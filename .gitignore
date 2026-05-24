@@ -1,0 +1,28 @@
+.env
+.env.*
+!.env.example
+!backend/.env.example
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite3
+.venv/
+venv/
+node_modules/
+dist/
+.vite/
+outputs/
+logs/
+*.log
+.DS_Store
+
+# local/private docs and competition drafting notes
+docs/
+*_development_document*.md
+*_development_order*.md
+compete_x_agent_development*.md
+
+# generated build artifacts
+frontend/dist/
+frontend/.vite/
+backend/compete_x.db
