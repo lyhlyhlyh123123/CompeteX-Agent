@@ -27,6 +27,8 @@ class AgentState(TypedDict):
     claims: list[dict]
     report: str
     qa_result: dict
+    qa_history: list[dict]
+    schema_issues: list[dict]
 
     current_agent: str
     iterations: int

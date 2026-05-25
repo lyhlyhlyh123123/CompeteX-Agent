@@ -1,6 +1,7 @@
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from app.agents.schema_guard import validate_knowledge_base
 from app.agents.state import AgentState
 from app.services.llm_service import LLMService
 
@@ -9,7 +10,7 @@ llm = LLMService()
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 async def run(state: AgentState) -> AgentState:
@@ -159,6 +160,8 @@ Evidence:
         fallback=fallback_knowledge_base,
         max_tokens=8192,
     )
+    evidence_ids = {ev.get("source_id") for ev in evidences if ev.get("source_id")}
+    knowledge_base, schema_issues = validate_knowledge_base(knowledge_base, evidence_ids)
 
     events = [
         {
@@ -181,5 +184,13 @@ Evidence:
             "timestamp": _ts(),
         },
     ]
+    if schema_issues:
+        events.insert(2, {
+            "agent": "structurer",
+            "type": "schema_validation",
+            "content": f"Schema Guard 修复知识库字段 {len(schema_issues)} 处。",
+            "timestamp": _ts(),
+            "issues": schema_issues,
+        })
 
-    return {"knowledge_base": knowledge_base, "events": events, "current_agent": "structurer"}
+    return {"knowledge_base": knowledge_base, "schema_issues": schema_issues, "events": events, "current_agent": "structurer"}

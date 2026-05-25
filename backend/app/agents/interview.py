@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.agents.state import AgentState
+from app.agents.schema_guard import validate_interview_guide
 from app.services.llm_service import LLMService
 
 
@@ -8,7 +9,7 @@ llm = LLMService()
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def _research_plan(state: AgentState) -> dict:
@@ -155,10 +156,9 @@ QA 修订要求：{rework_instruction or '无'}"""
     if len(interview_guide) < 5:
         interview_guide = [_normalize(item, index) for index, item in enumerate(fallback["guide"], start=1)]
         interview_guide = [item for item in interview_guide if item]
+    interview_guide, schema_issues = validate_interview_guide(interview_guide)
 
-    return {
-        "interview_guide": interview_guide,
-        "events": [
+    events = [
             {
                 "agent": "interview",
                 "type": "output",
@@ -173,5 +173,18 @@ QA 修订要求：{rework_instruction or '无'}"""
                 "content": "访谈设计完成，交给 QA Agent 检查访谈质量。",
                 "timestamp": _ts(),
             },
-        ],
+    ]
+    if schema_issues:
+        events.insert(1, {
+            "agent": "interview",
+            "type": "schema_validation",
+            "content": f"Schema Guard 自动修复访谈提纲字段 {len(schema_issues)} 处，继续进入 QA。",
+            "timestamp": _ts(),
+            "issues": schema_issues,
+        })
+
+    return {
+        "interview_guide": interview_guide,
+        "schema_issues": schema_issues,
+        "events": events,
     }

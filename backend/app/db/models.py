@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import Column, String, Text, Integer, Float, Boolean
 from sqlalchemy.orm import DeclarativeBase
@@ -10,7 +10,7 @@ class Base(DeclarativeBase):
 
 
 def _now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 class ProjectModel(Base):
@@ -167,6 +167,42 @@ class QAResultModel(Base):
     score = Column(Float, default=0.0)
     issues_json = Column(Text, default="[]")
     next_node = Column(String, default="")
+    created_at = Column(String, default=_now)
+
+
+class SurveyResponseModel(Base):
+    __tablename__ = "survey_responses"
+
+    id = Column(String, primary_key=True)
+    task_id = Column(String, nullable=False, index=True)
+    respondent_name = Column(String, default="匿名用户")
+    respondent_contact = Column(String, default="")
+    answers_json = Column(Text, default="{}")
+    source_id = Column(String, default="")
+    created_at = Column(String, default=_now)
+
+
+class InterviewSessionModel(Base):
+    __tablename__ = "interview_sessions"
+
+    id = Column(String, primary_key=True)
+    task_id = Column(String, nullable=False, index=True)
+    interviewee_name = Column(String, default="匿名受访者")
+    interviewee_contact = Column(String, default="")
+    status = Column(String, default="active")
+    source_id = Column(String, default="")
+    created_at = Column(String, default=_now)
+    updated_at = Column(String, default=_now)
+
+
+class InterviewMessageModel(Base):
+    __tablename__ = "interview_messages"
+
+    id = Column(String, primary_key=True)
+    session_id = Column(String, nullable=False, index=True)
+    task_id = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=False)
+    content = Column(Text, default="")
     created_at = Column(String, default=_now)
 
 

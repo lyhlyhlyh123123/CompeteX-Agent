@@ -1,6 +1,6 @@
 import csv
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 
 from docx import Document
@@ -8,7 +8,7 @@ from openpyxl import load_workbook
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 async def read_upload_text(file) -> str:

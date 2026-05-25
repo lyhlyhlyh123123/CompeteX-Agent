@@ -1,6 +1,6 @@
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, desc, delete
 from sqlalchemy.orm import Session
@@ -14,6 +14,9 @@ from app.db.models import (
     ClaimModel,
     ReportModel,
     QAResultModel,
+    SurveyResponseModel,
+    InterviewSessionModel,
+    InterviewMessageModel,
     ToolCallModel,
     AgentMessageModel,
 )
@@ -24,7 +27,7 @@ def _uid():
 
 
 def _now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def create_project(db: Session, data: dict) -> ProjectModel:
@@ -298,13 +301,17 @@ def next_report_version(db: Session, task_id: str) -> int:
 
 
 def create_qa_result(db: Session, data: dict) -> QAResultModel:
+    issues_payload = {
+        "issues": data.get("issues", []),
+        "comparison": data.get("comparison", {}),
+    }
     qa = QAResultModel(
         id=_uid(),
         task_id=data["task_id"],
         report_id=data.get("report_id", ""),
         passed=data.get("passed", False),
         score=data.get("score", 0.0),
-        issues_json=json.dumps(data.get("issues", []), ensure_ascii=False),
+        issues_json=json.dumps(issues_payload, ensure_ascii=False),
         next_node=data.get("next_node", ""),
     )
     db.add(qa)
@@ -318,6 +325,93 @@ def get_latest_qa_result(db: Session, task_id: str) -> QAResultModel | None:
     ).scalar_one_or_none()
 
 
+def list_qa_results(db: Session, task_id: str) -> list[QAResultModel]:
+    return list(
+        db.execute(
+            select(QAResultModel).where(QAResultModel.task_id == task_id).order_by(QAResultModel.created_at)
+        ).scalars().all()
+    )
+
+
+def create_survey_response(db: Session, data: dict) -> SurveyResponseModel:
+    response = SurveyResponseModel(
+        id=data.get("id", _uid()),
+        task_id=data["task_id"],
+        respondent_name=data.get("respondent_name", "匿名用户") or "匿名用户",
+        respondent_contact=data.get("respondent_contact", ""),
+        answers_json=json.dumps(data.get("answers", {}), ensure_ascii=False),
+        source_id=data.get("source_id", ""),
+    )
+    db.add(response)
+    db.flush()
+    return response
+
+
+def list_survey_responses(db: Session, task_id: str) -> list[SurveyResponseModel]:
+    return list(
+        db.execute(
+            select(SurveyResponseModel).where(SurveyResponseModel.task_id == task_id).order_by(SurveyResponseModel.created_at)
+        ).scalars().all()
+    )
+
+
+def create_interview_session(db: Session, data: dict) -> InterviewSessionModel:
+    session = InterviewSessionModel(
+        id=data.get("id", _uid()),
+        task_id=data["task_id"],
+        interviewee_name=data.get("interviewee_name", "匿名受访者") or "匿名受访者",
+        interviewee_contact=data.get("interviewee_contact", ""),
+        status=data.get("status", "active"),
+        source_id=data.get("source_id", ""),
+        updated_at=_now(),
+    )
+    db.add(session)
+    db.flush()
+    return session
+
+
+def get_interview_session(db: Session, session_id: str) -> InterviewSessionModel | None:
+    return db.get(InterviewSessionModel, session_id)
+
+
+def list_interview_sessions(db: Session, task_id: str) -> list[InterviewSessionModel]:
+    return list(
+        db.execute(
+            select(InterviewSessionModel).where(InterviewSessionModel.task_id == task_id).order_by(InterviewSessionModel.created_at)
+        ).scalars().all()
+    )
+
+
+def update_interview_session(db: Session, session_id: str, **values) -> None:
+    session = get_interview_session(db, session_id)
+    if session:
+        for key, value in values.items():
+            setattr(session, key, value)
+        session.updated_at = _now()
+        db.flush()
+
+
+def create_interview_message(db: Session, data: dict) -> InterviewMessageModel:
+    message = InterviewMessageModel(
+        id=data.get("id", _uid()),
+        session_id=data["session_id"],
+        task_id=data["task_id"],
+        role=data["role"],
+        content=data.get("content", ""),
+    )
+    db.add(message)
+    db.flush()
+    return message
+
+
+def list_interview_messages(db: Session, session_id: str) -> list[InterviewMessageModel]:
+    return list(
+        db.execute(
+            select(InterviewMessageModel).where(InterviewMessageModel.session_id == session_id).order_by(InterviewMessageModel.created_at)
+        ).scalars().all()
+    )
+
+
 def mark_sources_updated(db: Session, task_id: str) -> None:
     """Keep historical outputs, but mark that new evidence is waiting for user-confirmed analysis."""
     update_task_status(db, task_id, "waiting_upload")
@@ -327,7 +421,7 @@ def delete_task(db: Session, task_id: str) -> bool:
     task = get_task(db, task_id)
     if not task:
         return False
-    for model in [AgentRunModel, EvidenceModel, KnowledgeItemModel, ClaimModel, ReportModel, QAResultModel, ToolCallModel, AgentMessageModel]:
+    for model in [AgentRunModel, EvidenceModel, KnowledgeItemModel, ClaimModel, ReportModel, QAResultModel, SurveyResponseModel, InterviewSessionModel, InterviewMessageModel, ToolCallModel, AgentMessageModel]:
         db.execute(delete(model).where(model.task_id == task_id))
     db.delete(task)
     db.flush()

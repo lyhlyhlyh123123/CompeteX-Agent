@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.agents.state import AgentState
+from app.agents.schema_guard import validate_survey_questions
 from app.services.llm_service import LLMService
 
 
@@ -8,7 +9,7 @@ llm = LLMService()
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def _product_options(state: AgentState) -> list[str]:
@@ -244,10 +245,9 @@ QA 修订要求：{rework_instruction or '无'}"""
     if len(survey_questions) < 8:
         survey_questions = [_normalize_question(item, index) for index, item in enumerate(fallback_questions, start=1)]
         survey_questions = [item for item in survey_questions if item]
+    survey_questions, schema_issues = validate_survey_questions(survey_questions)
 
-    return {
-        "survey_questions": survey_questions,
-        "events": [
+    events = [
             {
                 "agent": "survey",
                 "type": "output",
@@ -262,5 +262,18 @@ QA 修订要求：{rework_instruction or '无'}"""
                 "content": "问卷设计完成，交给 QA Agent 检查问卷质量。",
                 "timestamp": _ts(),
             },
-        ],
+    ]
+    if schema_issues:
+        events.insert(1, {
+            "agent": "survey",
+            "type": "schema_validation",
+            "content": f"Schema Guard 自动修复问卷字段 {len(schema_issues)} 处，继续进入 QA。",
+            "timestamp": _ts(),
+            "issues": schema_issues,
+        })
+
+    return {
+        "survey_questions": survey_questions,
+        "schema_issues": schema_issues,
+        "events": events,
     }

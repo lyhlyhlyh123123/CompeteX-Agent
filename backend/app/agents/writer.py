@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.agents.state import AgentState
 from app.services.llm_service import LLMService
@@ -8,7 +8,7 @@ llm = LLMService()
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def _cite(evidence_ids: list[str]) -> str:

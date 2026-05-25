@@ -1,14 +1,16 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from app.agents.protocol import finish_action, route_feedback_action
 from app.agents.state import AgentState
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 async def run(state: AgentState) -> AgentState:
     issues = []
+    previous_history = state.get("qa_history", [])
     claims = state.get("claims", [])
     evidences = state.get("evidences", [])
     ev_ids = {ev.get("source_id") for ev in evidences}
@@ -76,6 +78,14 @@ async def run(state: AgentState) -> AgentState:
                 "required_action": "补充带 evidence_ids 的竞品画像。",
             }
         )
+    for schema_issue in state.get("schema_issues", []):
+        if schema_issue.get("severity") == "high":
+            issues.append({
+                **schema_issue,
+                "issue_type": "schema_auto_repaired",
+                "severity": "low",
+                "message": f"已自动修复：{schema_issue.get('message', '')}",
+            })
 
     high = [issue for issue in issues if issue["severity"] == "high"]
     medium = [issue for issue in issues if issue["severity"] == "medium"]
@@ -86,7 +96,35 @@ async def run(state: AgentState) -> AgentState:
         target_agents = [issue["target_agent"] for issue in high] or [issue["target_agent"] for issue in medium]
         next_node = max(set(target_agents), key=target_agents.count)
 
-    qa_result = {"passed": passed, "score": score, "issues": issues, "next_node": next_node}
+    version = len(previous_history) + 1
+    previous = previous_history[-1] if previous_history else {}
+    previous_score = previous.get("score")
+    resolved_issue_count = max(0, len(previous.get("issues", [])) - len(issues)) if previous else 0
+    comparison = {
+        "version": version,
+        "previous_score": previous_score,
+        "current_score": score,
+        "score_delta": (score - previous_score) if isinstance(previous_score, (int, float)) else None,
+        "previous_issue_count": len(previous.get("issues", [])) if previous else 0,
+        "current_issue_count": len(issues),
+        "resolved_issue_count": resolved_issue_count,
+        "rework_from": previous.get("next_node", "") if previous else "",
+        "improvement_summary": (
+            f"QA v{version} 较上一版提升 {score - previous_score} 分，减少 {resolved_issue_count} 个问题。"
+            if isinstance(previous_score, (int, float))
+            else "首次报告 QA，作为后续返工对比基线。"
+        ),
+    }
+    qa_result = {"passed": passed, "score": score, "issues": issues, "next_node": next_node, "comparison": comparison}
+    if next_node:
+        qa_action = route_feedback_action(
+            "qa",
+            next_node,
+            {"task_id": state["task_id"], "qa_version": version, "score": score, "issues": issues},
+            "QA 发现高优先级问题，需要打回对应 Agent 重做。",
+        )
+    else:
+        qa_action = finish_action("qa", {"task_id": state["task_id"], "qa_version": version, "score": score}, "QA 通过或达到最大返工轮次，流程结束。")
     events = [
         {
             "agent": "qa",
@@ -97,8 +135,9 @@ async def run(state: AgentState) -> AgentState:
         {
             "agent": "qa",
             "type": "output",
-            "content": f"QA {'通过' if passed else '未通过'}，得分 {score}，发现问题 {len(issues)} 个。",
+            "content": f"QA v{version} {'通过' if passed else '未通过'}，得分 {score}，发现问题 {len(issues)} 个。",
             "timestamp": _ts(),
+            "comparison": comparison,
         },
     ]
     if next_node:
@@ -108,6 +147,7 @@ async def run(state: AgentState) -> AgentState:
                 "type": "handoff",
                 "content": f"发现需要修复的问题，打回 {next_node} 重新处理。",
                 "timestamp": _ts(),
+                "action": qa_action,
             }
         )
     else:
@@ -117,12 +157,14 @@ async def run(state: AgentState) -> AgentState:
                 "type": "handoff",
                 "content": "QA 通过，工作流完成。",
                 "timestamp": _ts(),
+                "action": qa_action,
             }
         )
 
     next_iterations = state.get("iterations", 0) + (0 if passed else 1)
     return {
         "qa_result": qa_result,
+        "qa_history": previous_history + [qa_result],
         "events": events,
         "current_agent": "qa",
         "iterations": next_iterations,

@@ -1,29 +1,48 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import AsyncGenerator
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from loguru import logger
 
 from app.agents.graph import analysis_graph, design_graph
+from app.agents.protocol import AGENT_SCHEMAS, call_agent_action, call_tool_action, route_feedback_action
 from app.agents.state import AgentState
 from app.db import crud
 from app.db.session import get_db
 from app.schemas.task_schema import TaskCreate, TaskResponse, TaskStatus
+from app.services.llm_service import LLMService
 from app.tools import registry
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+llm = LLMService()
 
 _tasks: dict[str, dict] = {}
 _background_tasks: dict[str, asyncio.Task] = {}
 
 
+class SurveyResponseCreate(BaseModel):
+    respondent_name: str = "匿名用户"
+    respondent_contact: str = ""
+    answers: dict[str, object]
+
+
+class InterviewSessionCreate(BaseModel):
+    interviewee_name: str = "匿名受访者"
+    interviewee_contact: str = ""
+
+
+class InterviewMessageCreate(BaseModel):
+    content: str
+
+
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def _initial_state(task_id: str, task_data: dict, extra: dict | None = None) -> AgentState:
@@ -50,6 +69,8 @@ def _initial_state(task_id: str, task_data: dict, extra: dict | None = None) -> 
         "claims": [],
         "report": "",
         "qa_result": {},
+        "qa_history": [],
+        "schema_issues": [],
         "current_agent": "",
         "iterations": 0,
         "max_iterations": 3,
@@ -78,6 +99,86 @@ HANDOFF_TARGETS = {
     "qa": "final_report",
     "orchestrator": "planner",
 }
+
+
+def _compact_state_for_agent(agent_name: str, state: dict) -> dict:
+    keys_by_agent = {
+        "planner": ["analysis_mode", "target_product", "competitors", "industry", "analysis_goal", "need_survey", "need_interview"],
+        "survey": ["collection_plan", "survey_qa_result", "target_product", "competitors", "industry"],
+        "survey_qa": ["survey_questions"],
+        "interview": ["collection_plan", "interview_qa_result", "target_product", "competitors", "industry"],
+        "interview_qa": ["interview_guide"],
+        "evidence_builder": ["uploaded_documents", "evidences"],
+        "structurer": ["evidences"],
+        "analyst": ["knowledge_base", "evidences", "qa_result"],
+        "writer": ["claims", "knowledge_base", "evidences", "qa_result"],
+        "qa": ["claims", "report", "knowledge_base", "evidences"],
+    }
+    compact = {key: state.get(key) for key in keys_by_agent.get(agent_name, ["task_id", "analysis_mode", "target_product"])}
+    return _shrink_payload(compact)
+
+
+def _agent_output_from_state(agent_name: str, state: dict) -> dict:
+    keys_by_agent = {
+        "planner": ["collection_plan"],
+        "survey": ["survey_questions", "schema_issues"],
+        "survey_qa": ["survey_qa_result"],
+        "interview": ["interview_guide", "schema_issues"],
+        "interview_qa": ["interview_qa_result"],
+        "evidence_builder": ["evidences"],
+        "structurer": ["knowledge_base", "schema_issues"],
+        "analyst": ["claims", "schema_issues"],
+        "writer": ["report"],
+        "qa": ["qa_result", "qa_history"],
+    }
+    output = {key: state.get(key) for key in keys_by_agent.get(agent_name, [])}
+    return _shrink_payload(output)
+
+
+def _shrink_payload(value, depth: int = 0):
+    if depth >= 4:
+        return "..."
+    if isinstance(value, str):
+        return value if len(value) <= 800 else value[:800] + "...[truncated]"
+    if isinstance(value, list):
+        return [_shrink_payload(item, depth + 1) for item in value[:5]]
+    if isinstance(value, dict):
+        return {key: _shrink_payload(item, depth + 1) for key, item in list(value.items())[:12]}
+    return value
+
+
+def _protocol_action_from_event(agent_name: str, event: dict, task_id: str) -> dict:
+    if isinstance(event.get("action"), dict):
+        return event["action"]
+    target = event.get("route") or HANDOFF_TARGETS.get(agent_name, "")
+    payload = {
+        "task_id": task_id,
+        "event_type": event.get("type", "event"),
+        "schema": AGENT_SCHEMAS.get(target or agent_name, {}),
+    }
+    content = event.get("content", "")
+    if event.get("type") == "handoff" and "打回" in content and target:
+        return route_feedback_action(agent_name, target, {**payload, "issues": event.get("issues", [])}, content)
+    if event.get("type") == "handoff" and target:
+        return call_agent_action(agent_name, target, payload, content)
+    if event.get("tool_trace"):
+        return call_tool_action(agent_name, "llm.json_chat", payload, "Agent 调用 LLM 工具生成结构化输出。")
+    return {}
+
+
+def _parse_qa_payload(raw: str) -> tuple[list, dict]:
+    if not raw:
+        return [], {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], {}
+    if isinstance(payload, list):
+        return payload, {}
+    if isinstance(payload, dict):
+        issues = payload.get("issues", [])
+        return issues if isinstance(issues, list) else [], payload.get("comparison", {})
+    return [], {}
 
 
 async def _run_graph_with_live_events(graph, initial_state: AgentState, task_id: str) -> dict:
@@ -124,12 +225,16 @@ def _persist_final_state(
         agent_name = event.get("agent", "unknown")
         if agent_name and agent_name != "system":
             tool_trace = event.get("tool_trace", {}) if isinstance(event.get("tool_trace", {}), dict) else {}
+            protocol_action = _protocol_action_from_event(agent_name, event, task_id)
+            target_agent = protocol_action.get("target") or HANDOFF_TARGETS.get(agent_name, "")
             crud.create_agent_run(db, {
                 "task_id": task_id,
                 "agent_name": agent_name,
                 "analysis_mode": task_data["analysis_mode"],
                 "input_json": json.dumps({
                     "task_id": task_id,
+                    "agent_input": _compact_state_for_agent(agent_name, final_state),
+                    "input_schema": AGENT_SCHEMAS.get(agent_name, {}).get("input_schema", ""),
                     "system_prompt": tool_trace.get("system_prompt", ""),
                     "user_prompt": tool_trace.get("user_prompt", ""),
                 }, ensure_ascii=False),
@@ -145,11 +250,16 @@ def _persist_final_state(
                 "project_id": project_id,
                 "task_id": task_id,
                 "from_agent": agent_name,
-                "to_agent": HANDOFF_TARGETS.get(agent_name, ""),
-                "message_type": event.get("type", "event"),
+                "to_agent": target_agent,
+                "message_type": "action" if protocol_action else event.get("type", "event"),
                 "payload": {
                     "content": event.get("content", ""),
-                    "event": event,
+                    "action": _shrink_payload(protocol_action),
+                    "input": _compact_state_for_agent(agent_name, final_state),
+                    "output": _agent_output_from_state(agent_name, final_state),
+                    "schema": AGENT_SCHEMAS.get(agent_name, {}),
+                    "target_schema": AGENT_SCHEMAS.get(target_agent, {}),
+                    "event": _shrink_payload(event),
                 },
             })
 
@@ -216,8 +326,21 @@ def _persist_final_state(
                 "evidence_ids": items.get("evidence_ids", []),
             })
 
+    qa_history = final_state.get("qa_history", [])
+    if qa_history:
+        latest_report = crud.get_latest_report(db, task_id)
+        for qa_item in qa_history:
+            crud.create_qa_result(db, {
+                "task_id": task_id,
+                "report_id": latest_report.id if latest_report else "",
+                "passed": qa_item.get("passed", False),
+                "score": qa_item.get("score", 0.0),
+                "issues": qa_item.get("issues", []),
+                "comparison": qa_item.get("comparison", {}),
+                "next_node": qa_item.get("next_node", ""),
+            })
     qa_result = final_state.get("qa_result", {})
-    if qa_result:
+    if qa_result and not qa_history:
         latest_report = crud.get_latest_report(db, task_id)
         crud.create_qa_result(db, {
             "task_id": task_id,
@@ -225,6 +348,7 @@ def _persist_final_state(
             "passed": qa_result.get("passed", False),
             "score": qa_result.get("score", 0.0),
             "issues": qa_result.get("issues", []),
+            "comparison": qa_result.get("comparison", {}),
             "next_node": qa_result.get("next_node", ""),
         })
 
@@ -589,16 +713,33 @@ async def _upload_as_evidence(
     evidence = tool_result["evidence"]
     crud.mark_sources_updated(db, task_id)
     model = crud.create_evidence(db, evidence)
+    protocol_action = call_tool_action(
+        "information_collection",
+        "parse_uploaded_file",
+        {
+            "task_id": task_id,
+            "file_name": file.filename or "upload",
+            "source_type": source_type,
+            "dimension": dimension,
+            "output_schema": "Evidence draft",
+        },
+        "用户上传资料后，信息采集 Agent 调用文件解析 Tool 生成证据。",
+    )
     crud.create_agent_message(db, {
         "project_id": task.project_id or "default_project",
         "task_id": task_id,
         "from_agent": "information_collection",
         "to_agent": "evidence_builder",
-        "message_type": "tool_result",
+        "message_type": "action",
         "payload": {
+            "action": protocol_action,
             "tool": "parse_uploaded_file",
             "source_id": model.source_id,
             "source_type": model.source_type,
+            "input": {"file_name": file.filename or "upload", "source_type": source_type, "dimension": dimension},
+            "output": {"evidence": evidence},
+            "schema": AGENT_SCHEMAS.get("information_collection", {}),
+            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
         },
     })
     crud.create_agent_run(db, {
@@ -703,12 +844,334 @@ async def get_survey_questions(task_id: str, db: Session = Depends(get_db)):
     return json.loads(items[-1].content_json) if items[-1].content_json else {"questions": []}
 
 
+@router.get("/{task_id}/survey/public")
+async def get_public_survey(task_id: str, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Survey not found")
+    content = await get_survey_questions(task_id, db)
+    questions = content.get("questions", [])
+    if not questions:
+        raise HTTPException(status_code=404, detail="Survey is not ready")
+    responses = crud.list_survey_responses(db, task_id)
+    return {
+        "task": task.to_dict(),
+        "questions": questions,
+        "response_count": len(responses),
+    }
+
+
+@router.post("/{task_id}/survey/responses")
+async def submit_survey_response(task_id: str, request: SurveyResponseCreate, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Survey not found")
+    content = await get_survey_questions(task_id, db)
+    questions = content.get("questions", [])
+    question_map = {question.get("question_id"): question for question in questions}
+    if not question_map:
+        raise HTTPException(status_code=400, detail="Survey is not ready")
+
+    readable_answers = []
+    for question_id, answer in request.answers.items():
+        question = question_map.get(question_id, {})
+        readable_answers.append({
+            "question_id": question_id,
+            "question": question.get("question", question_id),
+            "dimension": question.get("dimension", ""),
+            "answer": answer,
+        })
+    source_id = f"survey_response_{uuid.uuid4().hex[:8]}"
+    snippet_parts = []
+    for item in readable_answers[:8]:
+        answer = item["answer"]
+        answer_text = " / ".join(map(str, answer)) if isinstance(answer, list) else str(answer)
+        snippet_parts.append(f"{item['question']}：{answer_text}")
+    snippet = "；".join(snippet_parts)
+
+    response = crud.create_survey_response(db, {
+        "task_id": task_id,
+        "respondent_name": request.respondent_name,
+        "respondent_contact": request.respondent_contact,
+        "answers": {
+            "raw": request.answers,
+            "readable": readable_answers,
+        },
+        "source_id": source_id,
+    })
+    evidence = crud.create_evidence(db, {
+        "source_id": source_id,
+        "task_id": task_id,
+        "competitor": task.target_product,
+        "dimension": "user_voices",
+        "source_type": "survey_response",
+        "title": f"在线问卷答卷：{request.respondent_name or '匿名用户'}",
+        "publisher": "online_survey",
+        "access_time": _now(),
+        "content_snippet": snippet[:1000],
+        "raw_text": json.dumps(readable_answers, ensure_ascii=False),
+        "credibility": "A",
+        "collection_method": "online_survey",
+    })
+    crud.mark_sources_updated(db, task_id)
+    crud.create_agent_message(db, {
+        "project_id": task.project_id or "default_project",
+        "task_id": task_id,
+        "from_agent": "information_collection",
+        "to_agent": "evidence_builder",
+        "message_type": "action",
+        "payload": {
+            "action": call_agent_action(
+                "information_collection",
+                "evidence_builder",
+                {"task_id": task_id, "source_id": evidence.source_id, "source_type": "survey_response"},
+                "在线问卷提交完成，通知 Evidence Builder 接收新证据。",
+            ),
+            "input": {"response_id": response.id, "answer_count": len(readable_answers)},
+            "output": {"evidence_source_id": evidence.source_id, "snippet": snippet[:240]},
+            "schema": AGENT_SCHEMAS.get("information_collection", {}),
+            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
+        },
+    })
+    db.commit()
+    return {
+        "response_id": response.id,
+        "source_id": evidence.source_id,
+        "message": "提交成功，答卷已进入 Evidence Store，等待任务负责人确认后开始分析。",
+    }
+
+
+@router.get("/{task_id}/survey/responses")
+async def list_survey_responses(task_id: str, db: Session = Depends(get_db)):
+    responses = crud.list_survey_responses(db, task_id)
+    return [
+        {
+            "id": response.id,
+            "respondent_name": response.respondent_name,
+            "respondent_contact": response.respondent_contact,
+            "source_id": response.source_id,
+            "answers": json.loads(response.answers_json) if response.answers_json else {},
+            "created_at": response.created_at,
+        }
+        for response in responses
+    ]
+
+
 @router.get("/{task_id}/interview/guide")
 async def get_interview_guide(task_id: str, db: Session = Depends(get_db)):
     items = [item for item in crud.list_knowledge_items(db, task_id) if item.knowledge_type == "interview_guide"]
     if not items:
         return {"guide": []}
     return json.loads(items[-1].content_json) if items[-1].content_json else {"guide": []}
+
+
+@router.get("/{task_id}/interview/public")
+async def get_public_interview(task_id: str, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    guide = await get_interview_guide(task_id, db)
+    if not guide.get("guide"):
+        raise HTTPException(status_code=404, detail="Interview guide is not ready")
+    sessions = crud.list_interview_sessions(db, task_id)
+    return {
+        "task": task.to_dict(),
+        "guide": guide.get("guide", []),
+        "session_count": len(sessions),
+    }
+
+
+def _interview_opening(task, guide: list[dict]) -> str:
+    first = guide[0]["question"] if guide else "可以先介绍一下你当前的使用场景吗？"
+    return (
+        f"你好，我是 CompeteX-Agent 的 AI 访谈助手。今天想了解你对 {task.target_product} "
+        f"及相关竞品的真实体验。我们会围绕使用场景、痛点、价格/付费、切换意愿和改进建议展开。"
+        f"\n\n第一个问题：{first}"
+    )
+
+
+@router.post("/{task_id}/interview/sessions")
+async def create_interview_session(task_id: str, request: InterviewSessionCreate, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    guide = await get_interview_guide(task_id, db)
+    if not guide.get("guide"):
+        raise HTTPException(status_code=400, detail="Interview guide is not ready")
+    session = crud.create_interview_session(db, {
+        "task_id": task_id,
+        "interviewee_name": request.interviewee_name,
+        "interviewee_contact": request.interviewee_contact,
+    })
+    opening = _interview_opening(task, guide.get("guide", []))
+    message = crud.create_interview_message(db, {
+        "session_id": session.id,
+        "task_id": task_id,
+        "role": "assistant",
+        "content": opening,
+    })
+    db.commit()
+    return {
+        "session_id": session.id,
+        "status": session.status,
+        "message": {
+            "id": message.id,
+            "role": message.role,
+            "content": message.content,
+            "created_at": message.created_at,
+        },
+    }
+
+
+async def _next_interview_reply(task, guide: list[dict], messages: list, user_message: str) -> tuple[str, dict]:
+    transcript = "\n".join(f"{message.role}: {message.content}" for message in messages[-12:])
+    guide_text = "\n".join(
+        f"{index + 1}. {item.get('question', '')} 追问：{' / '.join(item.get('followups', [])[:3])}"
+        for index, item in enumerate(guide[:8])
+    )
+    fallback = {
+        "reply": "谢谢你的反馈。能否再具体举一个最近的真实场景，说明你为什么会这样选择？",
+        "should_finish": False,
+    }
+    system_prompt = """你是 CompeteX-Agent 的 AI Interview Agent。
+你正在做竞品分析访谈，目标是挖掘真实场景、选择原因、痛点、价格/付费意愿、切换因素和改进建议。
+只能输出 JSON：
+{"reply": "下一句访谈回复", "should_finish": false}
+要求：
+1. 一次只问一个问题。
+2. 优先根据访谈提纲推进，但要根据用户回答自然追问。
+3. 不要诱导用户夸目标产品。
+4. 如果已经覆盖主要问题并且用户回答充分，可以 should_finish=true 并礼貌收尾。"""
+    user_prompt = f"""目标产品：{task.target_product}
+竞品：{task.competitors}
+行业：{task.industry}
+访谈提纲：
+{guide_text}
+
+最近对话：
+{transcript}
+
+用户刚刚回答：{user_message}"""
+    result, trace = await llm.json_chat(system_prompt, user_prompt, fallback=fallback, max_tokens=1024, temperature=0.35)
+    reply = str(result.get("reply") or fallback["reply"])
+    return reply, trace
+
+
+@router.post("/{task_id}/interview/sessions/{session_id}/messages")
+async def send_interview_message(task_id: str, session_id: str, request: InterviewMessageCreate, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    session = crud.get_interview_session(db, session_id)
+    if not task or not session or session.task_id != task_id:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    if session.status == "completed":
+        raise HTTPException(status_code=400, detail="Interview session already completed")
+    user_text = request.content.strip()
+    if not user_text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty")
+    user_message = crud.create_interview_message(db, {
+        "session_id": session_id,
+        "task_id": task_id,
+        "role": "user",
+        "content": user_text,
+    })
+    guide = (await get_interview_guide(task_id, db)).get("guide", [])
+    messages = crud.list_interview_messages(db, session_id)
+    reply, trace = await _next_interview_reply(task, guide, messages, user_text)
+    assistant_message = crud.create_interview_message(db, {
+        "session_id": session_id,
+        "task_id": task_id,
+        "role": "assistant",
+        "content": reply,
+    })
+    db.commit()
+    return {
+        "messages": [
+            {"id": user_message.id, "role": user_message.role, "content": user_message.content, "created_at": user_message.created_at},
+            {"id": assistant_message.id, "role": assistant_message.role, "content": assistant_message.content, "created_at": assistant_message.created_at},
+        ],
+        "llm": {"used_llm": trace.get("used_llm"), "latency_ms": trace.get("latency_ms"), "error": trace.get("error")},
+    }
+
+
+@router.post("/{task_id}/interview/sessions/{session_id}/finish")
+async def finish_interview_session(task_id: str, session_id: str, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    session = crud.get_interview_session(db, session_id)
+    if not task or not session or session.task_id != task_id:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    messages = crud.list_interview_messages(db, session_id)
+    if len([message for message in messages if message.role == "user"]) < 1:
+        raise HTTPException(status_code=400, detail="请至少完成一轮回答后再结束访谈。")
+    transcript = "\n".join(f"{message.role}: {message.content}" for message in messages)
+    source_id = f"interview_session_{uuid.uuid4().hex[:8]}"
+    fallback_summary = "；".join(message.content for message in messages if message.role == "user")[:800]
+    summary_result, trace = await llm.json_chat(
+        "你是访谈资料整理工具。只能输出 JSON：{\"summary\":\"访谈摘要\"}",
+        f"请把以下竞品分析访谈整理成 300 字以内中文摘要，保留用户角色、使用产品、痛点、选择原因、付费/切换因素。\n{transcript}",
+        fallback={"summary": fallback_summary},
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    summary = str(summary_result.get("summary") or fallback_summary)
+    evidence = crud.create_evidence(db, {
+        "source_id": source_id,
+        "task_id": task_id,
+        "competitor": task.target_product,
+        "dimension": "user_voices",
+        "source_type": "ai_interview",
+        "title": f"AI 在线访谈：{session.interviewee_name}",
+        "publisher": "ai_interview_agent",
+        "access_time": _now(),
+        "content_snippet": summary[:1000],
+        "raw_text": transcript,
+        "credibility": "A",
+        "collection_method": "online_ai_interview",
+    })
+    crud.update_interview_session(db, session_id, status="completed", source_id=evidence.source_id)
+    crud.mark_sources_updated(db, task_id)
+    crud.create_agent_message(db, {
+        "project_id": task.project_id or "default_project",
+        "task_id": task_id,
+        "from_agent": "information_collection",
+        "to_agent": "evidence_builder",
+        "message_type": "action",
+        "payload": {
+            "action": call_agent_action(
+                "information_collection",
+                "evidence_builder",
+                {"task_id": task_id, "source_id": evidence.source_id, "source_type": "ai_interview"},
+                "AI 在线访谈结束并完成摘要，通知 Evidence Builder 接收访谈证据。",
+            ),
+            "input": {"session_id": session_id, "message_count": len(messages)},
+            "output": {"evidence_source_id": evidence.source_id, "summary": summary[:240]},
+            "schema": AGENT_SCHEMAS.get("information_collection", {}),
+            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
+        },
+    })
+    db.commit()
+    return {
+        "session_id": session_id,
+        "source_id": evidence.source_id,
+        "summary": summary,
+        "llm": {"used_llm": trace.get("used_llm"), "latency_ms": trace.get("latency_ms"), "error": trace.get("error")},
+    }
+
+
+@router.get("/{task_id}/interview/sessions")
+async def list_interview_sessions(task_id: str, db: Session = Depends(get_db)):
+    sessions = crud.list_interview_sessions(db, task_id)
+    return [
+        {
+            "id": session.id,
+            "interviewee_name": session.interviewee_name,
+            "interviewee_contact": session.interviewee_contact,
+            "status": session.status,
+            "source_id": session.source_id,
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+        }
+        for session in sessions
+    ]
 
 
 @router.get("/{task_id}/traces")
@@ -721,20 +1184,20 @@ async def list_traces(task_id: str, db: Session = Depends(get_db)):
             return live_traces
 
     runs = crud.list_agent_runs(db, task_id)
-    persisted_traces = [
-        {
+    persisted_traces = []
+    for r in runs:
+        output = json.loads(r.output_json) if r.output_json else {}
+        persisted_traces.append({
             "agent_name": r.agent_name,
             "status": r.status,
             "token_input": r.token_input,
             "token_output": r.token_output,
             "latency_ms": r.latency_ms,
             "error_message": r.error_message,
-            "created_at": r.created_at,
+            "created_at": output.get("timestamp", r.created_at),
             "input_json": json.loads(r.input_json) if r.input_json else {},
-            "output_json": json.loads(r.output_json) if r.output_json else {},
-        }
-        for r in runs
-    ]
+            "output_json": output,
+        })
     return persisted_traces or [_event_to_trace(event) for event in memory_events]
 
 
@@ -743,12 +1206,32 @@ async def get_qa_result(task_id: str, db: Session = Depends(get_db)):
     qa = crud.get_latest_qa_result(db, task_id)
     if not qa:
         return {"passed": True, "score": 100, "issues": []}
+    issues, comparison = _parse_qa_payload(qa.issues_json)
     return {
         "passed": qa.passed,
         "score": qa.score,
-        "issues": json.loads(qa.issues_json) if qa.issues_json else [],
+        "issues": issues,
         "next_node": qa.next_node,
+        "comparison": comparison,
     }
+
+
+@router.get("/{task_id}/qa/history")
+async def get_qa_history(task_id: str, db: Session = Depends(get_db)):
+    results = crud.list_qa_results(db, task_id)
+    history = []
+    for index, qa in enumerate(results, start=1):
+        issues, comparison = _parse_qa_payload(qa.issues_json)
+        history.append({
+            "version": comparison.get("version", index) if isinstance(comparison, dict) else index,
+            "passed": qa.passed,
+            "score": qa.score,
+            "issues": issues,
+            "next_node": qa.next_node,
+            "comparison": comparison,
+            "created_at": qa.created_at,
+        })
+    return history
 
 
 @router.get("/{task_id}/metrics")
@@ -761,6 +1244,7 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
     claims = crud.list_claims(db, task_id)
     traces = crud.list_agent_runs(db, task_id)
     qa = crud.get_latest_qa_result(db, task_id)
+    qa_history = crud.list_qa_results(db, task_id)
 
     cited_claims = 0
     for claim in claims:
@@ -782,6 +1266,31 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
         and ("Routing back" in event.get("content", "") or "打回" in event.get("content", ""))
     ])
     total_latency_ms = sum(run.latency_ms or 0 for run in traces)
+    competitors = [task.target_product] + task.to_dict().get("competitors", [])
+    covered_competitors = {
+        evidence.competitor for evidence in evidences
+        if evidence.competitor and evidence.competitor in competitors
+    }
+    evidence_coverage_rate = round((len(covered_competitors) / len(competitors)) * 100, 1) if competitors else 0
+    manual_source_types = {"survey_response", "ai_interview", "uploaded_document", "survey_result", "user_interview"}
+    manual_evidence_count = len([
+        evidence for evidence in evidences
+        if evidence.source_type in manual_source_types or evidence.collection_method in {"user_upload", "online_survey", "online_ai_interview"}
+    ])
+    qa_pass_rate = round((len([item for item in qa_history if item.passed]) / len(qa_history)) * 100, 1) if qa_history else (100 if qa and qa.passed else 0)
+    issue_counts = []
+    qa_versions = []
+    for index, item in enumerate(qa_history, start=1):
+        issues, comparison = _parse_qa_payload(item.issues_json)
+        issue_counts.append(len(issues))
+        qa_versions.append({
+            "version": comparison.get("version", index) if isinstance(comparison, dict) else index,
+            "score": item.score,
+            "passed": item.passed,
+            "issue_count": len(issues),
+            "next_node": item.next_node,
+            "comparison": comparison,
+        })
 
     return {
         "task_id": task_id,
@@ -791,8 +1300,16 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
         "trace_count": len(traces),
         "qa_score": qa.score if qa else 0,
         "qa_passed": qa.passed if qa else False,
+        "qa_pass_rate": qa_pass_rate,
+        "qa_versions": qa_versions,
         "rework_count": rework_count,
         "traceability_rate": round((cited_claims / len(claims)) * 100, 1) if claims else 0,
+        "citation_coverage_rate": round((cited_claims / len(claims)) * 100, 1) if claims else 0,
+        "evidence_coverage_rate": evidence_coverage_rate,
+        "covered_competitor_count": len(covered_competitors),
+        "expected_competitor_count": len(competitors),
+        "manual_supplement_rate": round((manual_evidence_count / len(evidences)) * 100, 1) if evidences else 0,
+        "avg_analysis_latency_ms": round(total_latency_ms / len(traces), 1) if traces else 0,
         "source_count_by_type": {
             source_type: len([e for e in evidences if e.source_type == source_type])
             for source_type in sorted({e.source_type for e in evidences})

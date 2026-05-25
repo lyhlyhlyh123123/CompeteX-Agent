@@ -50,6 +50,14 @@ type QA = {
   score: number;
   issues: Array<{ issue_type: string; severity: string; location: string; message: string; target_agent: string }>;
   next_node?: string;
+  comparison?: {
+    version?: number;
+    previous_score?: number | null;
+    current_score?: number;
+    score_delta?: number | null;
+    resolved_issue_count?: number;
+    improvement_summary?: string;
+  };
 };
 
 type SurveyQuestion = {
@@ -114,8 +122,24 @@ type Metrics = {
   trace_count: number;
   qa_score: number;
   qa_passed: boolean;
+  qa_pass_rate: number;
+  qa_versions: Array<{
+    version: number;
+    score: number;
+    passed: boolean;
+    issue_count: number;
+    next_node: string;
+    comparison?: { improvement_summary?: string; score_delta?: number | null; resolved_issue_count?: number };
+  }>;
   rework_count: number;
   traceability_rate: number;
+  citation_coverage_rate: number;
+  evidence_coverage_rate: number;
+  manual_supplement_rate: number;
+  avg_analysis_latency_ms: number;
+  covered_competitor_count: number;
+  expected_competitor_count: number;
+  token_total: number;
 };
 
 type ToolCall = {
@@ -133,8 +157,42 @@ type AgentMessage = {
   from_agent: string;
   to_agent: string;
   message_type: string;
-  payload: Record<string, unknown>;
+  payload: {
+    content?: string;
+    action?: { reason?: string; action?: string; target?: string; payload?: Record<string, unknown> };
+    input?: Record<string, unknown>;
+    output?: Record<string, unknown>;
+    schema?: Record<string, unknown>;
+    target_schema?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
   created_at: string;
+};
+
+type SurveyResponse = {
+  id: string;
+  respondent_name: string;
+  respondent_contact: string;
+  source_id: string;
+  answers: Record<string, unknown>;
+  created_at: string;
+};
+
+type InterviewSession = {
+  id: string;
+  interviewee_name: string;
+  interviewee_contact: string;
+  status: string;
+  source_id: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type ChatMessage = {
+  id?: string;
+  role: "assistant" | "user";
+  content: string;
+  created_at?: string;
 };
 
 const emptyQA: QA = { passed: false, score: 0, issues: [] };
@@ -206,6 +264,17 @@ function eventToTrace(event: Record<string, unknown>): Trace {
   } as Trace;
 }
 
+function traceTimeValue(trace: Trace) {
+  const value = Date.parse(trace.created_at || "");
+  return Number.isFinite(value) ? value : 0;
+}
+
+function formatTraceTime(value?: string) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return value?.slice(11, 19) ?? "--:--:--";
+  return date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 function mergeTraces(current: Trace[], incoming: Trace[]) {
   const seen = new Set(current.map((trace) => `${trace.created_at}|${trace.agent_name}|${trace.output_json?.type ?? ""}|${trace.output_json?.content ?? ""}`));
   const merged = [...current];
@@ -216,7 +285,7 @@ function mergeTraces(current: Trace[], incoming: Trace[]) {
       merged.push(trace);
     }
   }
-  return merged;
+  return merged.sort((a, b) => traceTimeValue(a) - traceTimeValue(b));
 }
 
 function evidenceDomId(sourceId: string) {
@@ -233,6 +302,14 @@ function jumpToEvidence(sourceId: string) {
 }
 
 function App() {
+  const surveyMatch = window.location.pathname.match(/^\/survey\/([^/]+)/);
+  if (surveyMatch) return <PublicSurveyPage taskId={surveyMatch[1]} />;
+  const interviewMatch = window.location.pathname.match(/^\/interview\/([^/]+)/);
+  if (interviewMatch) return <PublicInterviewPage taskId={interviewMatch[1]} />;
+  return <Workbench />;
+}
+
+function Workbench() {
   const [page, setPage] = useState<Page>("dashboard");
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -258,6 +335,8 @@ function App() {
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([]);
+  const [surveyResponses, setSurveyResponses] = useState<SurveyResponse[]>([]);
+  const [interviewSessions, setInterviewSessions] = useState<InterviewSession[]>([]);
 
   const selectedTask = useMemo(() => tasks.find((task) => task.id === selectedId), [tasks, selectedId]);
   const completedCount = tasks.filter((task) => task.status === "completed").length;
@@ -275,7 +354,7 @@ function App() {
 
   async function refreshDetails(taskId = selectedId) {
     if (!taskId) return;
-    const [surveyRes, interviewRes, evidenceRes, knowledgeRes, claimsRes, reportRes, qaRes, traceRes, metricsRes, toolRes, messageRes] = await Promise.allSettled([
+    const [surveyRes, interviewRes, evidenceRes, knowledgeRes, claimsRes, reportRes, qaRes, traceRes, metricsRes, toolRes, messageRes, responseRes, interviewSessionRes] = await Promise.allSettled([
       axios.get<{ questions: SurveyQuestion[]; qa?: QA }>(`${API_BASE}/api/tasks/${taskId}/survey`),
       axios.get<{ guide: InterviewQuestion[]; qa?: QA }>(`${API_BASE}/api/tasks/${taskId}/interview/guide`),
       axios.get<Evidence[]>(`${API_BASE}/api/tasks/${taskId}/evidences`),
@@ -287,6 +366,8 @@ function App() {
       axios.get<Metrics>(`${API_BASE}/api/tasks/${taskId}/metrics`),
       axios.get<ToolCall[]>(`${API_BASE}/api/tasks/${taskId}/tool-calls`),
       axios.get<AgentMessage[]>(`${API_BASE}/api/tasks/${taskId}/messages`),
+      axios.get<SurveyResponse[]>(`${API_BASE}/api/tasks/${taskId}/survey/responses`),
+      axios.get<InterviewSession[]>(`${API_BASE}/api/tasks/${taskId}/interview/sessions`),
     ]);
     setSurvey(surveyRes.status === "fulfilled" ? surveyRes.value.data : { questions: [] });
     setInterview(interviewRes.status === "fulfilled" ? interviewRes.value.data : { guide: [] });
@@ -303,6 +384,8 @@ function App() {
     setMetrics(metricsRes.status === "fulfilled" ? metricsRes.value.data : null);
     setToolCalls(toolRes.status === "fulfilled" ? toolRes.value.data : []);
     setAgentMessages(messageRes.status === "fulfilled" ? messageRes.value.data : []);
+    setSurveyResponses(responseRes.status === "fulfilled" ? responseRes.value.data : []);
+    setInterviewSessions(interviewSessionRes.status === "fulfilled" ? interviewSessionRes.value.data : []);
   }
 
   async function createAnalysis(event: FormEvent) {
@@ -366,6 +449,8 @@ function App() {
     setMetrics(null);
     setToolCalls([]);
     setAgentMessages([]);
+    setSurveyResponses([]);
+    setInterviewSessions([]);
     setUploadNotice("");
   }
 
@@ -603,7 +688,9 @@ function App() {
               task={selectedTask}
               traces={traces}
               survey={survey}
+              surveyResponses={surveyResponses}
               interview={interview}
+              interviewSessions={interviewSessions}
               evidences={evidences}
               claims={claims}
               report={report}
@@ -736,7 +823,15 @@ function Dashboard({
       <div className="mt-8 grid grid-cols-3 gap-6">
         <MetricCard label="活跃分析" value={activeCount} icon={<Zap />} accent="blue" note="较昨日 +2" />
         <MetricCard label="已完成报告" value={completedCount} icon={<FileText />} accent="violet" note="本周累计" />
-        <MetricCard label="QA 通过率" value={`${metrics?.qa_passed ? 100 : metrics?.qa_score ?? 0}%`} icon={<Gauge />} accent="green" note="正常运行" />
+        <MetricCard label="QA 通过率" value={`${metrics?.qa_pass_rate ?? (metrics?.qa_passed ? 100 : metrics?.qa_score ?? 0)}%`} icon={<Gauge />} accent="green" note="按 QA 版本统计" />
+      </div>
+
+      <div className="mt-6 grid grid-cols-5 gap-4">
+        <MetricMini label="证据覆盖率" value={`${metrics?.evidence_coverage_rate ?? 0}%`} />
+        <MetricMini label="引用覆盖率" value={`${metrics?.citation_coverage_rate ?? metrics?.traceability_rate ?? 0}%`} />
+        <MetricMini label="人工补充率" value={`${metrics?.manual_supplement_rate ?? 0}%`} />
+        <MetricMini label="平均耗时" value={`${Math.round(metrics?.avg_analysis_latency_ms ?? 0)}ms`} />
+        <MetricMini label="Token" value={metrics?.token_total ?? 0} />
       </div>
 
       <div className="mt-8 grid grid-cols-[minmax(0,1fr)_300px] gap-7">
@@ -802,7 +897,9 @@ function CollaborationHub({
   task,
   traces,
   survey,
+  surveyResponses,
   interview,
+  interviewSessions,
   evidences,
   claims,
   report,
@@ -818,7 +915,9 @@ function CollaborationHub({
   task?: Task;
   traces: Trace[];
   survey: { questions: SurveyQuestion[]; qa?: QA };
+  surveyResponses: SurveyResponse[];
   interview: { guide: InterviewQuestion[]; qa?: QA };
+  interviewSessions: InterviewSession[];
   evidences: Evidence[];
   claims: Claim[];
   report: Report | null;
@@ -845,6 +944,12 @@ function CollaborationHub({
             <div className="mb-4 border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
               {uploadNotice}
             </div>
+          )}
+          {task && survey.questions.length > 0 && (
+            <OnlineSurveyPanel taskId={task.id} responseCount={surveyResponses.length} />
+          )}
+          {task && interview.guide.length > 0 && (
+            <OnlineInterviewPanel taskId={task.id} sessionCount={interviewSessions.length} />
           )}
           <div className="mt-10 grid grid-cols-3 gap-4">
             <ActionPanel title="问卷设计" count={survey.questions.length} qa={survey.qa} onDownload={onDownloadSurvey} uploadLabel="上传结果" accept=".csv,.xlsx" onUpload={onUploadSurvey} />
@@ -1017,7 +1122,12 @@ function LogsView({
                     <strong>{message.from_agent} → {message.to_agent || "state"}</strong>
                     <span className="text-blue-700">{message.message_type}</span>
                   </div>
-                  <p className="mt-1 line-clamp-2 text-xs text-slate-500">{String(message.payload?.content ?? "")}</p>
+                  <p className="mt-1 line-clamp-2 text-xs text-slate-500">{String(message.payload?.content ?? message.payload?.action?.reason ?? "")}</p>
+                  {message.payload?.action && (
+                    <pre className="mt-2 max-h-24 overflow-auto whitespace-pre-wrap bg-white p-2 text-[11px] leading-4 text-slate-500">
+                      {JSON.stringify(message.payload.action, null, 2)}
+                    </pre>
+                  )}
                 </div>
               )) : <p className="text-sm text-slate-500">暂无 Agent 通讯。</p>}
             </div>
@@ -1028,7 +1138,7 @@ function LogsView({
             <article key={`${trace.created_at}-${index}`} className={`border bg-white shadow-sm ${index === traces.length - 1 ? "border-blue-500" : "border-slate-200"}`}>
               <header className="flex items-center justify-between border-b border-slate-100 bg-blue-50/60 px-4 py-3">
                 <div className="flex items-center gap-3">
-                  <span className="font-mono text-sm text-slate-500">{trace.created_at?.slice(11, 23)}</span>
+                  <span className="font-mono text-sm text-slate-500">{formatTraceTime(trace.created_at)}</span>
                   <span className="rounded bg-blue-700 px-2 py-1 text-xs font-bold text-white">{trace.agent_name}</span>
                 </div>
                 <span className="text-xs font-semibold text-slate-500">ID: trc-{index + 1}</span>
@@ -1051,6 +1161,24 @@ function LogsView({
             <MetricMini label="QA" value={metrics?.qa_score ?? 0} />
             <MetricMini label="Evidence" value={metrics?.evidence_count ?? 0} />
             <MetricMini label="Claims" value={metrics?.claim_count ?? 0} />
+            <MetricMini label="证据覆盖" value={`${metrics?.evidence_coverage_rate ?? 0}%`} />
+            <MetricMini label="引用覆盖" value={`${metrics?.citation_coverage_rate ?? 0}%`} />
+            <MetricMini label="人工补充" value={`${metrics?.manual_supplement_rate ?? 0}%`} />
+            <MetricMini label="平均耗时" value={`${Math.round(metrics?.avg_analysis_latency_ms ?? 0)}ms`} />
+          </div>
+        </div>
+        <div className="mt-6 border border-slate-200 bg-white p-4 shadow-sm">
+          <h3 className="font-bold">QA 版本对比</h3>
+          <div className="mt-3 grid gap-2">
+            {metrics?.qa_versions?.length ? metrics.qa_versions.map((item) => (
+              <div key={item.version} className="border border-slate-100 bg-slate-50 p-3 text-xs leading-5">
+                <div className="flex items-center justify-between">
+                  <strong>v{item.version} · {item.score}分</strong>
+                  <span className={item.passed ? "text-emerald-700" : "text-red-600"}>{item.passed ? "通过" : `打回 ${item.next_node || "-"}`}</span>
+                </div>
+                <p className="mt-1 text-slate-500">问题 {item.issue_count} 个 · {item.comparison?.improvement_summary || "暂无对比"}</p>
+              </div>
+            )) : <p className="text-sm text-slate-500">暂无 QA 版本。</p>}
           </div>
         </div>
       </aside>
@@ -1160,6 +1288,52 @@ function ActionPanel({ title, count, qa, onDownload, uploadLabel, accept, onUplo
   );
 }
 
+function OnlineSurveyPanel({ taskId, responseCount }: { taskId: string; responseCount: number }) {
+  const surveyUrl = `${window.location.origin}/survey/${taskId}`;
+  async function copyLink() {
+    await navigator.clipboard.writeText(surveyUrl);
+  }
+  return (
+    <div className="mb-4 border border-blue-200 bg-white p-4 shadow-sm">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <p className="font-bold text-slate-900">在线问卷采集</p>
+          <p className="mt-1 text-sm text-slate-500">把链接发给受访者，提交后会直接进入 Evidence Store，无需上传 CSV。</p>
+        </div>
+        <span className="rounded bg-emerald-50 px-3 py-2 text-sm font-bold text-emerald-700">已收集 {responseCount} 份</span>
+      </div>
+      <div className="mt-3 flex gap-2">
+        <input readOnly value={surveyUrl} className="h-10 min-w-0 flex-1 rounded-sm border border-slate-200 bg-slate-50 px-3 text-sm text-slate-600" />
+        <button onClick={copyLink} className="h-10 rounded-sm bg-blue-800 px-4 text-sm font-bold text-white hover:bg-blue-900">复制链接</button>
+        <a href={surveyUrl} target="_blank" className="inline-flex h-10 items-center rounded-sm border border-slate-200 px-4 text-sm font-bold text-slate-700 hover:bg-slate-50">打开</a>
+      </div>
+    </div>
+  );
+}
+
+function OnlineInterviewPanel({ taskId, sessionCount }: { taskId: string; sessionCount: number }) {
+  const interviewUrl = `${window.location.origin}/interview/${taskId}`;
+  async function copyLink() {
+    await navigator.clipboard.writeText(interviewUrl);
+  }
+  return (
+    <div className="mb-4 border border-violet-200 bg-white p-4 shadow-sm">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <p className="font-bold text-slate-900">AI 在线访谈</p>
+          <p className="mt-1 text-sm text-slate-500">把链接发给受访者，AI 会按访谈提纲对话追问，结束后自动沉淀为 Evidence。</p>
+        </div>
+        <span className="rounded bg-violet-50 px-3 py-2 text-sm font-bold text-violet-700">访谈 {sessionCount} 场</span>
+      </div>
+      <div className="mt-3 flex gap-2">
+        <input readOnly value={interviewUrl} className="h-10 min-w-0 flex-1 rounded-sm border border-slate-200 bg-slate-50 px-3 text-sm text-slate-600" />
+        <button onClick={copyLink} className="h-10 rounded-sm bg-violet-700 px-4 text-sm font-bold text-white hover:bg-violet-800">复制链接</button>
+        <a href={interviewUrl} target="_blank" className="inline-flex h-10 items-center rounded-sm border border-slate-200 px-4 text-sm font-bold text-slate-700 hover:bg-slate-50">打开</a>
+      </div>
+    </div>
+  );
+}
+
 function FileUpload({ label, accept, onChange }: { label: string; accept: string; onChange: (files: FileList | null) => void }) {
   return (
     <label className="relative inline-flex h-9 cursor-pointer items-center gap-2 overflow-hidden rounded-sm border border-slate-200 bg-white px-3 text-sm font-semibold hover:bg-slate-50">
@@ -1192,7 +1366,7 @@ function MessageCard({ trace, active }: { trace: Trace; active: boolean }) {
   return (
     <article className={`border p-3 text-sm shadow-sm ${active ? "border-blue-500 bg-blue-50" : "border-slate-200 bg-white"}`}>
       <header className="flex items-center justify-between text-xs font-bold text-slate-500">
-        <span>[{trace.created_at?.slice(11, 19)}] {trace.agent_name}</span>
+        <span>[{formatTraceTime(trace.created_at)}] {trace.agent_name}</span>
         <span>{active ? "Processing" : trace.status}</span>
       </header>
       <p className="mt-3 whitespace-pre-wrap leading-6 text-slate-700">{trace.output_json.content || JSON.stringify(trace.output_json)}</p>
@@ -1352,6 +1526,296 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 function IconButton({ icon }: { icon: ReactNode }) {
   return <button className="grid h-12 w-12 place-items-center border-r border-slate-200 text-slate-500 last:border-r-0 hover:bg-slate-50">{icon}</button>;
+}
+
+function PublicSurveyPage({ taskId }: { taskId: string }) {
+  const [loading, setLoading] = useState(true);
+  const [submitted, setSubmitted] = useState(false);
+  const [error, setError] = useState("");
+  const [task, setTask] = useState<Task | null>(null);
+  const [questions, setQuestions] = useState<SurveyQuestion[]>([]);
+  const [respondentName, setRespondentName] = useState("");
+  const [respondentContact, setRespondentContact] = useState("");
+  const [answers, setAnswers] = useState<Record<string, unknown>>({});
+
+  useEffect(() => {
+    async function loadSurvey() {
+      setLoading(true);
+      setError("");
+      try {
+        const { data } = await axios.get<{ task: Task; questions: SurveyQuestion[] }>(`${API_BASE}/api/tasks/${taskId}/survey/public`);
+        setTask(data.task);
+        setQuestions(data.questions);
+      } catch (err) {
+        setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+      } finally {
+        setLoading(false);
+      }
+    }
+    loadSurvey();
+  }, [taskId]);
+
+  function updateAnswer(question: SurveyQuestion, value: string, checked = true) {
+    setAnswers((current) => {
+      if (question.question_type !== "multiple_choice") return { ...current, [question.question_id]: value };
+      const existing = Array.isArray(current[question.question_id]) ? current[question.question_id] as string[] : [];
+      const next = checked ? Array.from(new Set([...existing, value])) : existing.filter((item) => item !== value);
+      return { ...current, [question.question_id]: next };
+    });
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    try {
+      await axios.post(`${API_BASE}/api/tasks/${taskId}/survey/responses`, {
+        respondent_name: respondentName.trim() || "匿名用户",
+        respondent_contact: respondentContact.trim(),
+        answers,
+      });
+      setSubmitted(true);
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+    }
+  }
+
+  if (loading) {
+    return <main className="grid min-h-screen place-items-center bg-slate-50 text-slate-600">正在加载问卷...</main>;
+  }
+
+  if (submitted) {
+    return (
+      <main className="grid min-h-screen place-items-center bg-slate-50 px-4">
+        <section className="w-full max-w-xl border border-emerald-200 bg-white p-8 text-center shadow-sm">
+          <CheckCircle2 className="mx-auto text-emerald-600" size={44} />
+          <h1 className="mt-4 text-2xl font-black text-slate-900">提交成功</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-500">感谢你的反馈，答卷已直接进入竞品分析任务的 Evidence Store。</p>
+        </section>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-50 px-4 py-8 text-slate-900">
+      <form onSubmit={submit} className="mx-auto max-w-3xl">
+        <header className="border border-slate-200 bg-white p-6 shadow-sm">
+          <p className="text-sm font-bold text-blue-700">CompeteX-Agent 在线问卷</p>
+          <h1 className="mt-2 text-3xl font-black">{task?.target_product ?? "竞品分析"} 调研问卷</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-500">{task?.analysis_goal}</p>
+          <div className="mt-4 grid grid-cols-2 gap-3">
+            <input className="input" value={respondentName} onChange={(event) => setRespondentName(event.target.value)} placeholder="你的称呼（可匿名）" />
+            <input className="input" value={respondentContact} onChange={(event) => setRespondentContact(event.target.value)} placeholder="联系方式（选填）" />
+          </div>
+        </header>
+
+        {error && <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+
+        <div className="mt-5 grid gap-4">
+          {questions.map((question, index) => {
+            const options = question.options?.length ? question.options : question.question_type === "boolean" ? ["是", "否", "不确定"] : question.question_type === "rating" ? ["1", "2", "3", "4", "5"] : [];
+            return (
+              <section key={question.question_id} className="border border-slate-200 bg-white p-5 shadow-sm">
+                <div className="flex gap-3">
+                  <span className="grid h-8 w-8 flex-none place-items-center rounded-sm bg-blue-800 text-sm font-bold text-white">{index + 1}</span>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="font-bold leading-6">{question.question}</h2>
+                    <p className="mt-1 text-xs text-slate-500">{question.question_type} · {question.dimension}</p>
+                    <div className="mt-4 grid gap-2">
+                      {question.question_type === "text" ? (
+                        <textarea className="input min-h-28 resize-y" onChange={(event) => updateAnswer(question, event.target.value)} />
+                      ) : question.question_type === "multiple_choice" ? (
+                        options.map((option) => (
+                          <label key={option} className="flex min-h-10 items-center gap-2 border border-slate-200 px-3 text-sm hover:bg-slate-50">
+                            <input type="checkbox" onChange={(event) => updateAnswer(question, option, event.target.checked)} />
+                            {option}
+                          </label>
+                        ))
+                      ) : (
+                        options.map((option) => (
+                          <label key={option} className="flex min-h-10 items-center gap-2 border border-slate-200 px-3 text-sm hover:bg-slate-50">
+                            <input type="radio" name={question.question_id} onChange={() => updateAnswer(question, option)} />
+                            {option}
+                          </label>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            );
+          })}
+        </div>
+
+        <div className="sticky bottom-0 mt-5 border border-slate-200 bg-white/95 p-4 text-right shadow-sm backdrop-blur">
+          <button className="h-11 rounded-sm bg-blue-800 px-8 text-sm font-bold text-white hover:bg-blue-900">提交问卷</button>
+        </div>
+      </form>
+    </main>
+  );
+}
+
+function PublicInterviewPage({ taskId }: { taskId: string }) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [task, setTask] = useState<Task | null>(null);
+  const [guide, setGuide] = useState<InterviewQuestion[]>([]);
+  const [intervieweeName, setIntervieweeName] = useState("");
+  const [intervieweeContact, setIntervieweeContact] = useState("");
+  const [sessionId, setSessionId] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [finished, setFinished] = useState(false);
+  const [evidenceId, setEvidenceId] = useState("");
+
+  useEffect(() => {
+    async function loadInterview() {
+      setLoading(true);
+      setError("");
+      try {
+        const { data } = await axios.get<{ task: Task; guide: InterviewQuestion[] }>(`${API_BASE}/api/tasks/${taskId}/interview/public`);
+        setTask(data.task);
+        setGuide(data.guide);
+      } catch (err) {
+        setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+      } finally {
+        setLoading(false);
+      }
+    }
+    loadInterview();
+  }, [taskId]);
+
+  async function startSession(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    try {
+      const { data } = await axios.post(`${API_BASE}/api/tasks/${taskId}/interview/sessions`, {
+        interviewee_name: intervieweeName.trim() || "匿名受访者",
+        interviewee_contact: intervieweeContact.trim(),
+      });
+      setSessionId(data.session_id);
+      setMessages([data.message]);
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+    }
+  }
+
+  async function sendMessage(event: FormEvent) {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!content || !sessionId) return;
+    setDraft("");
+    setSending(true);
+    setError("");
+    try {
+      setMessages((items) => [...items, { role: "user", content, created_at: new Date().toISOString() }]);
+      const { data } = await axios.post<{ messages: ChatMessage[] }>(`${API_BASE}/api/tasks/${taskId}/interview/sessions/${sessionId}/messages`, { content });
+      setMessages((items) => {
+        const withoutOptimistic = items.filter((item, index) => !(index === items.length - 1 && item.role === "user" && item.content === content && !item.id));
+        return [...withoutOptimistic, ...data.messages];
+      });
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function finishSession() {
+    if (!sessionId) return;
+    setSending(true);
+    setError("");
+    try {
+      const { data } = await axios.post(`${API_BASE}/api/tasks/${taskId}/interview/sessions/${sessionId}/finish`);
+      setEvidenceId(data.source_id);
+      setFinished(true);
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  if (loading) return <main className="grid min-h-screen place-items-center bg-slate-50 text-slate-600">正在加载访谈...</main>;
+
+  if (finished) {
+    return (
+      <main className="grid min-h-screen place-items-center bg-slate-50 px-4">
+        <section className="w-full max-w-xl border border-emerald-200 bg-white p-8 text-center shadow-sm">
+          <CheckCircle2 className="mx-auto text-emerald-600" size={44} />
+          <h1 className="mt-4 text-2xl font-black text-slate-900">访谈已完成</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-500">本次访谈已自动整理为 Evidence：{evidenceId}</p>
+        </section>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-slate-50 px-4 py-8 text-slate-900">
+      <section className="mx-auto grid max-w-5xl grid-cols-[280px_minmax(0,1fr)] gap-5">
+        <aside className="border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-sm font-bold text-violet-700">CompeteX-Agent AI 访谈</p>
+          <h1 className="mt-2 text-2xl font-black">{task?.target_product ?? "竞品分析"} 用户访谈</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-500">{task?.analysis_goal}</p>
+          <div className="mt-5">
+            <p className="mb-2 text-sm font-bold">访谈提纲</p>
+            <div className="grid gap-2">
+              {guide.slice(0, 6).map((item, index) => (
+                <div key={item.question_id ?? index} className="border border-slate-100 bg-slate-50 p-2 text-xs leading-5 text-slate-600">
+                  {index + 1}. {item.question}
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        <section className="border border-slate-200 bg-white shadow-sm">
+          {!sessionId ? (
+            <form onSubmit={startSession} className="p-6">
+              <h2 className="text-xl font-black">开始访谈</h2>
+              <p className="mt-2 text-sm text-slate-500">填写基础信息后，AI 会按提纲与你进行半结构化访谈。</p>
+              {error && <div className="mt-4 border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+              <div className="mt-5 grid grid-cols-2 gap-4">
+                <Field label="你的称呼">
+                  <input className="input" value={intervieweeName} onChange={(event) => setIntervieweeName(event.target.value)} placeholder="可匿名" />
+                </Field>
+                <Field label="联系方式（选填）">
+                  <input className="input" value={intervieweeContact} onChange={(event) => setIntervieweeContact(event.target.value)} />
+                </Field>
+              </div>
+              <button className="mt-5 h-11 rounded-sm bg-violet-700 px-6 text-sm font-bold text-white hover:bg-violet-800">进入访谈</button>
+            </form>
+          ) : (
+            <div className="flex h-[720px] flex-col">
+              <header className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+                <div>
+                  <p className="font-bold">AI 访谈进行中</p>
+                  <p className="text-xs text-slate-500">一次只回答一个问题，回答越具体越有帮助。</p>
+                </div>
+                <button disabled={sending} onClick={finishSession} className="h-9 rounded-sm border border-slate-200 px-4 text-sm font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50">结束访谈</button>
+              </header>
+              {error && <div className="mx-5 mt-4 border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
+              <div className="min-h-0 flex-1 overflow-auto p-5">
+                <div className="grid gap-3">
+                  {messages.map((message, index) => (
+                    <div key={`${message.created_at}-${index}`} className={`max-w-[82%] border p-3 text-sm leading-6 ${message.role === "user" ? "ml-auto border-blue-200 bg-blue-50" : "border-violet-100 bg-violet-50"}`}>
+                      <p className="mb-1 text-xs font-bold text-slate-500">{message.role === "user" ? "你" : "AI 访谈 Agent"}</p>
+                      {message.content}
+                    </div>
+                  ))}
+                  {sending && <div className="w-fit border border-slate-200 bg-slate-50 p-3 text-sm text-slate-500">AI 正在整理追问...</div>}
+                </div>
+              </div>
+              <form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-200 p-4">
+                <input className="input" value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="输入你的回答..." disabled={sending} />
+                <button disabled={sending || !draft.trim()} className="h-10 rounded-sm bg-violet-700 px-5 text-sm font-bold text-white hover:bg-violet-800 disabled:bg-slate-300">发送</button>
+              </form>
+            </div>
+          )}
+        </section>
+      </section>
+    </main>
+  );
 }
 
 export default App;

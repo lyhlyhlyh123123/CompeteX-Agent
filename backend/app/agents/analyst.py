@@ -1,5 +1,6 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from app.agents.schema_guard import validate_claims
 from app.agents.state import AgentState
 from app.services.llm_service import LLMService
 
@@ -8,7 +9,7 @@ llm = LLMService()
 
 
 def _ts() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
 def _all_evidence_ids(state: AgentState) -> list[str]:
@@ -153,6 +154,7 @@ Evidence:
     for claim in claims:
         if not claim.get("evidence_ids"):
             claim["evidence_ids"] = evidence_ids[-2:] or primary
+    claims, schema_issues = validate_claims(claims, set(evidence_ids))
 
     events = [
         {
@@ -175,5 +177,13 @@ Evidence:
             "timestamp": _ts(),
         },
     ]
+    if schema_issues:
+        events.insert(2, {
+            "agent": "analyst",
+            "type": "schema_validation",
+            "content": f"Schema Guard 修复 Claim 字段 {len(schema_issues)} 处，确保每条结论可溯源。",
+            "timestamp": _ts(),
+            "issues": schema_issues,
+        })
 
-    return {"claims": claims, "events": events, "current_agent": "analyst"}
+    return {"claims": claims, "schema_issues": schema_issues, "events": events, "current_agent": "analyst"}
