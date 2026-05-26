@@ -61,15 +61,23 @@ def _initial_state(task_id: str, task_data: dict, extra: dict | None = None) -> 
         "collection_plan": {},
         "survey_questions": [],
         "interview_guide": [],
-        "survey_qa_result": {},
-        "interview_qa_result": {},
         "uploaded_documents": [],
         "evidences": [],
+        "evidence_chunks": [],
+        "clue_snapshots": [],
+        "dimension_summaries": {},
         "knowledge_base": {},
         "claims": [],
+        "verification_results": [],
         "report": "",
         "qa_result": {},
         "qa_history": [],
+        "stage_qa_result": {},
+        "stage_qa_history": [],
+        "qa_target": "",
+        "current_stage": "",
+        "workflow_plan": {},
+        "workflow_runtime": {},
         "schema_issues": [],
         "current_agent": "",
         "iterations": 0,
@@ -86,33 +94,22 @@ def _initial_state(task_id: str, task_data: dict, extra: dict | None = None) -> 
 
 
 HANDOFF_TARGETS = {
-    "planner": "survey",
-    "survey": "survey_qa",
-    "survey_qa": "interview",
-    "interview": "interview_qa",
-    "interview_qa": "user_upload",
-    "information_collection": "evidence_builder",
-    "evidence_builder": "structurer",
-    "structurer": "analyst",
-    "analyst": "writer",
+    "planner": "information_collection",
+    "information_collection": "qa",
+    "analysis_integration": "qa",
     "writer": "qa",
-    "qa": "final_report",
+    "qa": "orchestrator",
     "orchestrator": "planner",
 }
 
 
 def _compact_state_for_agent(agent_name: str, state: dict) -> dict:
     keys_by_agent = {
-        "planner": ["analysis_mode", "target_product", "competitors", "industry", "analysis_goal", "need_survey", "need_interview"],
-        "survey": ["collection_plan", "survey_qa_result", "target_product", "competitors", "industry"],
-        "survey_qa": ["survey_questions"],
-        "interview": ["collection_plan", "interview_qa_result", "target_product", "competitors", "industry"],
-        "interview_qa": ["interview_guide"],
-        "evidence_builder": ["uploaded_documents", "evidences"],
-        "structurer": ["evidences"],
-        "analyst": ["knowledge_base", "evidences", "qa_result"],
-        "writer": ["claims", "knowledge_base", "evidences", "qa_result"],
-        "qa": ["claims", "report", "knowledge_base", "evidences"],
+        "planner": ["analysis_mode", "target_product", "competitors", "industry", "analysis_goal", "need_survey", "need_interview", "workflow_runtime"],
+        "information_collection": ["current_stage", "workflow_plan", "workflow_runtime", "collection_plan", "stage_qa_result", "stage_qa_history", "target_product", "competitors", "industry"],
+        "analysis_integration": ["current_stage", "workflow_plan", "workflow_runtime", "stage_qa_result", "evidences", "evidence_chunks", "clue_snapshots", "dimension_summaries", "knowledge_base", "claims", "verification_results"],
+        "writer": ["current_stage", "workflow_plan", "workflow_runtime", "claims", "knowledge_base", "evidences", "qa_result"],
+        "qa": ["current_stage", "workflow_plan", "workflow_runtime", "qa_target", "survey_questions", "interview_guide", "claims", "report", "knowledge_base", "evidences"],
     }
     compact = {key: state.get(key) for key in keys_by_agent.get(agent_name, ["task_id", "analysis_mode", "target_product"])}
     return _shrink_payload(compact)
@@ -120,16 +117,11 @@ def _compact_state_for_agent(agent_name: str, state: dict) -> dict:
 
 def _agent_output_from_state(agent_name: str, state: dict) -> dict:
     keys_by_agent = {
-        "planner": ["collection_plan"],
-        "survey": ["survey_questions", "schema_issues"],
-        "survey_qa": ["survey_qa_result"],
-        "interview": ["interview_guide", "schema_issues"],
-        "interview_qa": ["interview_qa_result"],
-        "evidence_builder": ["evidences"],
-        "structurer": ["knowledge_base", "schema_issues"],
-        "analyst": ["claims", "schema_issues"],
-        "writer": ["report"],
-        "qa": ["qa_result", "qa_history"],
+        "planner": ["collection_plan", "workflow_plan", "workflow_runtime"],
+        "information_collection": ["current_stage", "workflow_runtime", "survey_questions", "interview_guide", "schema_issues"],
+        "analysis_integration": ["current_stage", "workflow_runtime", "evidences", "evidence_chunks", "clue_snapshots", "dimension_summaries", "knowledge_base", "claims", "verification_results", "schema_issues"],
+        "writer": ["current_stage", "workflow_runtime", "report"],
+        "qa": ["current_stage", "workflow_runtime", "stage_qa_result", "qa_result", "qa_history"],
     }
     output = {key: state.get(key) for key in keys_by_agent.get(agent_name, [])}
     return _shrink_payload(output)
@@ -162,7 +154,10 @@ def _protocol_action_from_event(agent_name: str, event: dict, task_id: str) -> d
     if event.get("type") == "handoff" and target:
         return call_agent_action(agent_name, target, payload, content)
     if event.get("tool_trace"):
-        return call_tool_action(agent_name, "llm.json_chat", payload, "Agent 调用 LLM 工具生成结构化输出。")
+        tool_trace = event.get("tool_trace", {}) if isinstance(event.get("tool_trace"), dict) else {}
+        tool_name = tool_trace.get("tool_name", "llm.json_chat")
+        reason = "Agent 调用 LLM 工具生成结构化输出。" if tool_name == "llm.json_chat" else f"Agent 调用 {tool_name} 工具获取任务上下文。"
+        return call_tool_action(agent_name, tool_name, payload, reason)
     return {}
 
 
@@ -179,6 +174,13 @@ def _parse_qa_payload(raw: str) -> tuple[list, dict]:
         issues = payload.get("issues", [])
         return issues if isinstance(issues, list) else [], payload.get("comparison", {})
     return [], {}
+
+
+def _latest_stage_qa(final_state: dict, stage: str) -> dict:
+    for item in reversed(final_state.get("stage_qa_history", [])):
+        if item.get("stage") == stage:
+            return item
+    return {}
 
 
 async def _run_graph_with_live_events(graph, initial_state: AgentState, task_id: str) -> dict:
@@ -244,8 +246,38 @@ def _persist_final_state(
                 "token_input": tool_trace.get("token_input", 0),
                 "token_output": tool_trace.get("token_output", 0),
                 "latency_ms": tool_trace.get("latency_ms", 0),
+                "retry_count": tool_trace.get("retry_count", 0),
                 "error_message": tool_trace.get("error", ""),
             })
+            if event.get("tool_trace"):
+                tool_name = tool_trace.get("tool_name", "llm.json_chat")
+                if tool_name == "llm.json_chat":
+                    tool_input = {
+                        "system_prompt": tool_trace.get("system_prompt", ""),
+                        "user_prompt": tool_trace.get("user_prompt", ""),
+                    }
+                    tool_output = {
+                        "used_llm": tool_trace.get("used_llm", False),
+                        "raw_output": tool_trace.get("raw_output", ""),
+                        "retry_count": tool_trace.get("retry_count", 0),
+                        "attempts": tool_trace.get("attempts", []),
+                    }
+                    tool_status = "success" if tool_trace.get("used_llm") and not tool_trace.get("error") else "fallback"
+                else:
+                    tool_input = tool_trace.get("input_json", {})
+                    tool_output = tool_trace.get("output_json", {})
+                    tool_status = tool_trace.get("status", "success")
+                crud.create_tool_call(db, {
+                    "project_id": project_id,
+                    "task_id": task_id,
+                    "agent_name": agent_name,
+                    "tool_name": tool_name,
+                    "input_json": json.dumps(tool_input, ensure_ascii=False, default=str),
+                    "output_json": json.dumps(tool_output, ensure_ascii=False, default=str),
+                    "status": tool_status,
+                    "latency_ms": tool_trace.get("latency_ms", 0),
+                    "error_message": tool_trace.get("error", ""),
+                })
             crud.create_agent_message(db, {
                 "project_id": project_id,
                 "task_id": task_id,
@@ -282,6 +314,26 @@ def _persist_final_state(
             "evidence_ids": [],
         })
 
+    if final_state.get("workflow_plan"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "workflow_plan",
+            "content": final_state.get("workflow_plan", {}),
+            "evidence_ids": [],
+        })
+
+    if final_state.get("workflow_runtime"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "workflow_runtime",
+            "content": final_state.get("workflow_runtime", {}),
+            "evidence_ids": [
+                ev.get("source_id") for ev in final_state.get("evidences", []) if ev.get("source_id")
+            ],
+        })
+
     if final_state.get("survey_questions"):
         crud.create_knowledge_item(db, {
             "task_id": task_id,
@@ -289,7 +341,7 @@ def _persist_final_state(
             "knowledge_type": "survey_questions",
             "content": {
                 "questions": final_state.get("survey_questions", []),
-                "qa": final_state.get("survey_qa_result", {}),
+                "qa": _latest_stage_qa(final_state, "survey_generation"),
             },
             "evidence_ids": ["survey_design_001"],
         })
@@ -301,12 +353,50 @@ def _persist_final_state(
             "knowledge_type": "interview_guide",
             "content": {
                 "guide": final_state.get("interview_guide", []),
-                "qa": final_state.get("interview_qa_result", {}),
+                "qa": _latest_stage_qa(final_state, "interview_generation"),
             },
             "evidence_ids": ["interview_design_001"],
         })
 
     knowledge_base = final_state.get("knowledge_base", {})
+    if final_state.get("clue_snapshots"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "clue_snapshots",
+            "content": {"snapshots": final_state.get("clue_snapshots", [])},
+            "evidence_ids": [
+                ev.get("source_id") for ev in final_state.get("evidences", []) if ev.get("source_id")
+            ],
+        })
+
+    if final_state.get("dimension_summaries"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "dimension_summaries",
+            "content": final_state.get("dimension_summaries", {}),
+            "evidence_ids": sorted({
+                eid
+                for summary in final_state.get("dimension_summaries", {}).values()
+                if isinstance(summary, dict)
+                for eid in summary.get("evidence_ids", [])
+            }),
+        })
+
+    if final_state.get("verification_results"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "verification_results",
+            "content": {"verification_results": final_state.get("verification_results", [])},
+            "evidence_ids": sorted({
+                eid
+                for claim in final_state.get("claims", [])
+                for eid in claim.get("evidence_ids", [])
+            }),
+        })
+
     for knowledge_type, items in knowledge_base.items():
         if isinstance(items, list):
             for item in items:
@@ -326,13 +416,16 @@ def _persist_final_state(
                 "evidence_ids": items.get("evidence_ids", []),
             })
 
-    qa_history = final_state.get("qa_history", [])
+    qa_history = final_state.get("stage_qa_history", []) or final_state.get("qa_history", [])
     if qa_history:
         latest_report = crud.get_latest_report(db, task_id)
         for qa_item in qa_history:
+            stage = qa_item.get("stage", "report_generation")
             crud.create_qa_result(db, {
                 "task_id": task_id,
-                "report_id": latest_report.id if latest_report else "",
+                "report_id": latest_report.id if latest_report and stage == "report_generation" else "",
+                "stage": stage,
+                "target_stage": qa_item.get("target_stage", stage),
                 "passed": qa_item.get("passed", False),
                 "score": qa_item.get("score", 0.0),
                 "issues": qa_item.get("issues", []),
@@ -345,6 +438,8 @@ def _persist_final_state(
         crud.create_qa_result(db, {
             "task_id": task_id,
             "report_id": latest_report.id if latest_report else "",
+            "stage": qa_result.get("stage", "report_generation"),
+            "target_stage": qa_result.get("target_stage", "report_generation"),
             "passed": qa_result.get("passed", False),
             "score": qa_result.get("score", 0.0),
             "issues": qa_result.get("issues", []),
@@ -657,7 +752,7 @@ async def list_agent_messages(task_id: str, db: Session = Depends(get_db)):
 async def get_report(task_id: str, db: Session = Depends(get_db)):
     report = crud.get_latest_report(db, task_id)
     if not report:
-        raise HTTPException(status_code=404, detail="Report not found")
+        return None
     return {
         "task_id": report.task_id,
         "version": report.version,
@@ -723,13 +818,13 @@ async def _upload_as_evidence(
             "dimension": dimension,
             "output_schema": "Evidence draft",
         },
-        "用户上传资料后，信息采集 Agent 调用文件解析 Tool 生成证据。",
+        "用户上传资料后，Information Collection Agent 调用文件解析 Tool 生成证据。",
     )
     crud.create_agent_message(db, {
         "project_id": task.project_id or "default_project",
         "task_id": task_id,
         "from_agent": "information_collection",
-        "to_agent": "evidence_builder",
+        "to_agent": "analysis_integration",
         "message_type": "action",
         "payload": {
             "action": protocol_action,
@@ -739,7 +834,7 @@ async def _upload_as_evidence(
             "input": {"file_name": file.filename or "upload", "source_type": source_type, "dimension": dimension},
             "output": {"evidence": evidence},
             "schema": AGENT_SCHEMAS.get("information_collection", {}),
-            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
+            "target_schema": AGENT_SCHEMAS.get("analysis_integration", {}),
         },
     })
     crud.create_agent_run(db, {
@@ -918,19 +1013,19 @@ async def submit_survey_response(task_id: str, request: SurveyResponseCreate, db
         "project_id": task.project_id or "default_project",
         "task_id": task_id,
         "from_agent": "information_collection",
-        "to_agent": "evidence_builder",
+        "to_agent": "analysis_integration",
         "message_type": "action",
         "payload": {
             "action": call_agent_action(
                 "information_collection",
-                "evidence_builder",
+                "analysis_integration",
                 {"task_id": task_id, "source_id": evidence.source_id, "source_type": "survey_response"},
-                "在线问卷提交完成，通知 Evidence Builder 接收新证据。",
+                "在线问卷提交完成，通知 Analysis Integration 接收新证据。",
             ),
             "input": {"response_id": response.id, "answer_count": len(readable_answers)},
             "output": {"evidence_source_id": evidence.source_id, "snippet": snippet[:240]},
             "schema": AGENT_SCHEMAS.get("information_collection", {}),
-            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
+            "target_schema": AGENT_SCHEMAS.get("analysis_integration", {}),
         },
     })
     db.commit()
@@ -1033,7 +1128,7 @@ async def _next_interview_reply(task, guide: list[dict], messages: list, user_me
         "reply": "谢谢你的反馈。能否再具体举一个最近的真实场景，说明你为什么会这样选择？",
         "should_finish": False,
     }
-    system_prompt = """你是 CompeteX-Agent 的 AI Interview Agent。
+    system_prompt = """你是 CompeteX-Agent 中 Information Collection Agent 的 AI 访谈工具。
 你正在做竞品分析访谈，目标是挖掘真实场景、选择原因、痛点、价格/付费意愿、切换因素和改进建议。
 只能输出 JSON：
 {"reply": "下一句访谈回复", "should_finish": false}
@@ -1133,19 +1228,19 @@ async def finish_interview_session(task_id: str, session_id: str, db: Session = 
         "project_id": task.project_id or "default_project",
         "task_id": task_id,
         "from_agent": "information_collection",
-        "to_agent": "evidence_builder",
+        "to_agent": "analysis_integration",
         "message_type": "action",
         "payload": {
             "action": call_agent_action(
                 "information_collection",
-                "evidence_builder",
+                "analysis_integration",
                 {"task_id": task_id, "source_id": evidence.source_id, "source_type": "ai_interview"},
-                "AI 在线访谈结束并完成摘要，通知 Evidence Builder 接收访谈证据。",
+                "AI 在线访谈结束并完成摘要，通知 Analysis Integration 接收访谈证据。",
             ),
             "input": {"session_id": session_id, "message_count": len(messages)},
             "output": {"evidence_source_id": evidence.source_id, "summary": summary[:240]},
             "schema": AGENT_SCHEMAS.get("information_collection", {}),
-            "target_schema": AGENT_SCHEMAS.get("evidence_builder", {}),
+            "target_schema": AGENT_SCHEMAS.get("analysis_integration", {}),
         },
     })
     db.commit()
@@ -1212,6 +1307,7 @@ async def get_qa_result(task_id: str, db: Session = Depends(get_db)):
         "score": qa.score,
         "issues": issues,
         "next_node": qa.next_node,
+        "stage": comparison.get("stage", ""),
         "comparison": comparison,
     }
 
@@ -1224,6 +1320,7 @@ async def get_qa_history(task_id: str, db: Session = Depends(get_db)):
         issues, comparison = _parse_qa_payload(qa.issues_json)
         history.append({
             "version": comparison.get("version", index) if isinstance(comparison, dict) else index,
+            "stage": comparison.get("stage", "") if isinstance(comparison, dict) else "",
             "passed": qa.passed,
             "score": qa.score,
             "issues": issues,
@@ -1245,6 +1342,7 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
     traces = crud.list_agent_runs(db, task_id)
     qa = crud.get_latest_qa_result(db, task_id)
     qa_history = crud.list_qa_results(db, task_id)
+    knowledge_items = crud.list_knowledge_items(db, task_id)
 
     cited_claims = 0
     for claim in claims:
@@ -1285,12 +1383,27 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
         issue_counts.append(len(issues))
         qa_versions.append({
             "version": comparison.get("version", index) if isinstance(comparison, dict) else index,
+            "stage": comparison.get("stage", "") if isinstance(comparison, dict) else "",
             "score": item.score,
             "passed": item.passed,
             "issue_count": len(issues),
             "next_node": item.next_node,
             "comparison": comparison,
         })
+
+    workflow_plan = {}
+    workflow_runtime = {}
+    for item in knowledge_items:
+        if item.knowledge_type not in {"workflow_plan", "workflow_runtime"}:
+            continue
+        try:
+            content = json.loads(item.content_json) if item.content_json else {}
+        except json.JSONDecodeError:
+            content = {}
+        if item.knowledge_type == "workflow_plan":
+            workflow_plan = content
+        elif item.knowledge_type == "workflow_runtime":
+            workflow_runtime = content
 
     return {
         "task_id": task_id,
@@ -1302,6 +1415,8 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
         "qa_passed": qa.passed if qa else False,
         "qa_pass_rate": qa_pass_rate,
         "qa_versions": qa_versions,
+        "workflow_plan": workflow_plan,
+        "workflow_runtime": workflow_runtime,
         "rework_count": rework_count,
         "traceability_rate": round((cited_claims / len(claims)) * 100, 1) if claims else 0,
         "citation_coverage_rate": round((cited_claims / len(claims)) * 100, 1) if claims else 0,

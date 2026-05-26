@@ -243,7 +243,7 @@ def create_knowledge_item(db: Session, data: dict) -> KnowledgeItemModel:
 def list_knowledge_items(db: Session, task_id: str) -> list[KnowledgeItemModel]:
     return list(
         db.execute(
-            select(KnowledgeItemModel).where(KnowledgeItemModel.task_id == task_id)
+            select(KnowledgeItemModel).where(KnowledgeItemModel.task_id == task_id).order_by(KnowledgeItemModel.created_at)
         ).scalars().all()
     )
 
@@ -301,9 +301,18 @@ def next_report_version(db: Session, task_id: str) -> int:
 
 
 def create_qa_result(db: Session, data: dict) -> QAResultModel:
+    comparison = data.get("comparison", {})
+    if not isinstance(comparison, dict):
+        comparison = {}
+    if data.get("stage"):
+        comparison = {
+            **comparison,
+            "stage": data.get("stage", ""),
+            "target_stage": data.get("target_stage", ""),
+        }
     issues_payload = {
         "issues": data.get("issues", []),
-        "comparison": data.get("comparison", {}),
+        "comparison": comparison,
     }
     qa = QAResultModel(
         id=_uid(),

@@ -116,6 +116,7 @@ class LLMService:
         fallback: dict,
         temperature: float = 0.2,
         max_tokens: int = 4096,
+        max_retries: int = 1,
     ) -> tuple[dict, dict]:
         """Call the model and parse JSON, returning fallback when unavailable.
 
@@ -133,37 +134,52 @@ class LLMService:
                 "user_prompt": user_prompt,
                 "raw_output": json.dumps(fallback, ensure_ascii=False),
             }
-        try:
-            content, token_input, token_output, latency_ms = await asyncio.wait_for(
-                self.chat(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    json_mode=True,
-                ),
-                timeout=settings.LLM_TIMEOUT_SECONDS,
-            )
-            return self._safe_json_loads(content), {
-                "used_llm": True,
-                "token_input": token_input,
-                "token_output": token_output,
-                "latency_ms": latency_ms,
-                "error": "",
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "raw_output": content,
-            }
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            logger.warning(f"json_chat failed, fallback used: {error}")
-            return fallback, {
-                "used_llm": False,
-                "token_input": 0,
-                "token_output": 0,
-                "latency_ms": 0,
-                "error": error,
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "raw_output": json.dumps(fallback, ensure_ascii=False),
-            }
+        attempts = []
+        retry_prompt = user_prompt
+        for attempt in range(max_retries + 1):
+            try:
+                content, token_input, token_output, latency_ms = await asyncio.wait_for(
+                    self.chat(
+                        system_prompt=system_prompt,
+                        user_prompt=retry_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=True,
+                    ),
+                    timeout=settings.LLM_TIMEOUT_SECONDS,
+                )
+                parsed = self._safe_json_loads(content)
+                return parsed, {
+                    "used_llm": True,
+                    "token_input": token_input,
+                    "token_output": token_output,
+                    "latency_ms": latency_ms,
+                    "error": "",
+                    "retry_count": attempt,
+                    "attempts": attempts,
+                    "system_prompt": system_prompt,
+                    "user_prompt": retry_prompt,
+                    "raw_output": content,
+                }
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                attempts.append({"attempt": attempt + 1, "error": error})
+                logger.warning(f"json_chat attempt {attempt + 1} failed: {error}")
+                retry_prompt = (
+                    user_prompt
+                    + "\n\n上一次调用失败。请只输出合法 JSON，不要 Markdown，不要解释，不要多余文本。"
+                )
+        error = attempts[-1]["error"] if attempts else "unknown"
+        logger.warning(f"json_chat failed after {len(attempts)} attempts, fallback used: {error}")
+        return fallback, {
+            "used_llm": False,
+            "token_input": 0,
+            "token_output": 0,
+            "latency_ms": 0,
+            "error": error,
+            "retry_count": max(0, len(attempts) - 1),
+            "attempts": attempts,
+            "system_prompt": system_prompt,
+            "user_prompt": retry_prompt,
+            "raw_output": json.dumps(fallback, ensure_ascii=False),
+        }

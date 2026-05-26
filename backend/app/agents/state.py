@@ -19,15 +19,23 @@ class AgentState(TypedDict):
     collection_plan: dict
     survey_questions: list[dict]
     interview_guide: list[dict]
-    survey_qa_result: dict
-    interview_qa_result: dict
     uploaded_documents: list[dict]
     evidences: list[dict]
+    evidence_chunks: list[dict]
+    clue_snapshots: list[dict]
+    dimension_summaries: dict
     knowledge_base: dict
     claims: list[dict]
+    verification_results: list[dict]
     report: str
     qa_result: dict
     qa_history: list[dict]
+    stage_qa_result: dict
+    stage_qa_history: list[dict]
+    qa_target: str
+    current_stage: str
+    workflow_plan: dict
+    workflow_runtime: dict
     schema_issues: list[dict]
 
     current_agent: str

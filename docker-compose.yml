@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: competex-postgres
+    environment:
+      POSTGRES_DB: competex_agent
+      POSTGRES_USER: competex
+      POSTGRES_PASSWORD: competex
+    ports:
+      - "5432:5432"
+    volumes:
+      - competex_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U competex -d competex_agent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  competex_postgres_data:

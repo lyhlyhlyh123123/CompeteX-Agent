@@ -1,4 +1,10 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+ROOT_ENV_FILE = ROOT_DIR / ".env"
 
 
 class Settings(BaseSettings):
@@ -6,7 +12,9 @@ class Settings(BaseSettings):
     ARK_ENDPOINT_ID: str = ""
     ARK_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
 
-    DATABASE_URL: str = "sqlite:///./compete_x.db"
+    DATABASE_URL: str = "postgresql+psycopg://competex:competex@127.0.0.1:5432/competex_agent"
+    EVIDENCE_CHUNK_SIZE: int = 900
+    EVIDENCE_CHUNK_OVERLAP: int = 120
 
     MAX_ITERATIONS: int = 3
     LLM_TIMEOUT_SECONDS: int = 90
@@ -17,7 +25,7 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     class Config:
-        env_file = ".env"
+        env_file = str(ROOT_ENV_FILE)
         env_file_encoding = "utf-8"
 
 

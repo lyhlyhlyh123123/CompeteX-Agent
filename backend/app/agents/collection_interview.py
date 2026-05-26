@@ -112,9 +112,9 @@ async def run(state: AgentState) -> AgentState:
         return {
             "events": [
                 {
-                    "agent": "interview",
+                    "agent": "information_collection",
                     "type": "skipped",
-                    "content": "任务未启用访谈，跳过 Interview Designer。",
+                    "content": "任务未启用访谈，跳过 interview_generation 阶段。",
                     "timestamp": _ts(),
                 }
             ],
@@ -122,14 +122,14 @@ async def run(state: AgentState) -> AgentState:
 
     research_plan = _research_plan(state)
     fallback = {"guide": _fallback_guide(state)}
-    qa_feedback = state.get("interview_qa_result", {})
+    qa_feedback = state.get("stage_qa_result", {}) if state.get("current_stage") == "interview_generation" else {}
     rework_instruction = ""
     if qa_feedback and not qa_feedback.get("passed", True):
         rework_instruction = (
             "\n这是一次 QA 打回后的修订。必须逐条修复以下问题，补足追问和缺失维度："
             f"{qa_feedback.get('issues', [])}"
         )
-    system_prompt = """你是 CompeteX-Agent 的 Interview Designer。
+    system_prompt = """你是 CompeteX-Agent 的 Information Collection Agent，当前执行 interview_generation 阶段。
 请基于 Planner Agent 的 research_plan 生成半结构化访谈提纲，只能输出 JSON。
 JSON 格式：
 {
@@ -160,7 +160,7 @@ QA 修订要求：{rework_instruction or '无'}"""
 
     events = [
             {
-                "agent": "interview",
+                "agent": "information_collection",
                 "type": "output",
                 "content": f"{'已根据 QA 反馈重写' if rework_instruction else '已生成'} {len(interview_guide)} 条动态访谈提纲，并绑定追问。LLM={'启用' if trace.get('used_llm') else '降级'}",
                 "timestamp": _ts(),
@@ -168,15 +168,15 @@ QA 修订要求：{rework_instruction or '无'}"""
                 "revision_of": qa_feedback if rework_instruction else {},
             },
             {
-                "agent": "interview",
+                "agent": "information_collection",
                 "type": "handoff",
-                "content": "访谈设计完成，交给 QA Agent 检查访谈质量。",
+                "content": "interview_generation 阶段完成，交给统一 QA Agent 检查访谈质量。",
                 "timestamp": _ts(),
             },
     ]
     if schema_issues:
         events.insert(1, {
-            "agent": "interview",
+            "agent": "information_collection",
             "type": "schema_validation",
             "content": f"Schema Guard 自动修复访谈提纲字段 {len(schema_issues)} 处，继续进入 QA。",
             "timestamp": _ts(),

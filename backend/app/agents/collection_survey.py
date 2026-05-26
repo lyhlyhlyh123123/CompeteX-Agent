@@ -192,9 +192,9 @@ async def run(state: AgentState) -> AgentState:
         return {
             "events": [
                 {
-                    "agent": "survey",
+                    "agent": "information_collection",
                     "type": "skipped",
-                    "content": "任务未启用问卷，跳过 Survey Designer。",
+                    "content": "任务未启用问卷，跳过 survey_generation 阶段。",
                     "timestamp": _ts(),
                 }
             ],
@@ -202,14 +202,14 @@ async def run(state: AgentState) -> AgentState:
 
     fallback_questions = _pm_fallback(state) if state["analysis_mode"] == "product_manager" else _founder_fallback(state)
     research_plan = _research_plan(state)
-    qa_feedback = state.get("survey_qa_result", {})
+    qa_feedback = state.get("stage_qa_result", {}) if state.get("current_stage") == "survey_generation" else {}
     rework_instruction = ""
     if qa_feedback and not qa_feedback.get("passed", True):
         rework_instruction = (
             "\n这是一次 QA 打回后的修订。必须逐条修复以下问题，避免复用原问卷缺陷："
             f"{qa_feedback.get('issues', [])}"
         )
-    system_prompt = """你是 CompeteX-Agent 的 Survey Designer。
+    system_prompt = """你是 CompeteX-Agent 的 Information Collection Agent，当前执行 survey_generation 阶段。
 请为竞品分析生成一份可以直接发放和填写的结构化问卷，只能输出 JSON。
 JSON 格式：
 {
@@ -249,7 +249,7 @@ QA 修订要求：{rework_instruction or '无'}"""
 
     events = [
             {
-                "agent": "survey",
+                "agent": "information_collection",
                 "type": "output",
                 "content": f"{'已根据 QA 反馈重写' if rework_instruction else '已生成'} {len(survey_questions)} 道可填写问卷题，包含选择题、判断题、评分题和问答题。LLM={'启用' if trace.get('used_llm') else '降级'}",
                 "timestamp": _ts(),
@@ -257,15 +257,15 @@ QA 修订要求：{rework_instruction or '无'}"""
                 "revision_of": qa_feedback if rework_instruction else {},
             },
             {
-                "agent": "survey",
+                "agent": "information_collection",
                 "type": "handoff",
-                "content": "问卷设计完成，交给 QA Agent 检查问卷质量。",
+                "content": "survey_generation 阶段完成，交给统一 QA Agent 检查问卷质量。",
                 "timestamp": _ts(),
             },
     ]
     if schema_issues:
         events.insert(1, {
-            "agent": "survey",
+            "agent": "information_collection",
             "type": "schema_validation",
             "content": f"Schema Guard 自动修复问卷字段 {len(schema_issues)} 处，继续进入 QA。",
             "timestamp": _ts(),

@@ -8,51 +8,27 @@ from typing import Any
 AGENT_SCHEMAS: dict[str, dict[str, Any]] = {
     "orchestrator": {
         "input_schema": "TaskCreate + current AgentState",
-        "output_schema": '{"action": "call_agent|call_tool|route_feedback|finish", "target": string, "payload": object}',
+        "output_schema": '{"action": "call_agent|call_tool|route_feedback|finish", "target": string, "payload": object} + workflow_runtime.last_action',
     },
     "planner": {
         "input_schema": "Task metadata + analysis_mode + target_product + competitors",
-        "output_schema": "collection_plan.research_plan + analysis_dimensions + qa_policy",
-    },
-    "survey": {
-        "input_schema": "collection_plan.research_plan + survey_qa_result",
-        "output_schema": "survey_questions[]",
-    },
-    "survey_qa": {
-        "input_schema": "survey_questions[]",
-        "output_schema": "survey_qa_result{passed,score,issues,next_node}",
-    },
-    "interview": {
-        "input_schema": "collection_plan.research_plan + interview_qa_result",
-        "output_schema": "interview_guide[]",
-    },
-    "interview_qa": {
-        "input_schema": "interview_guide[]",
-        "output_schema": "interview_qa_result{passed,score,issues,next_node}",
+        "output_schema": "collection_plan.research_plan + analysis_dimensions + qa_policy + workflow_plan",
     },
     "information_collection": {
-        "input_schema": "uploaded_files + online_survey_responses + ai_interview_sessions",
-        "output_schema": "uploaded_documents[]",
+        "input_schema": "ResearchPlan + qa feedback + uploaded_files + online_survey_responses + ai_interview_sessions",
+        "output_schema": "SurveySchema | InterviewGuide | UploadedDocumentEvidence",
     },
-    "evidence_builder": {
-        "input_schema": "uploaded_documents[] + evidences[]",
-        "output_schema": "normalized evidences[]",
-    },
-    "structurer": {
-        "input_schema": "evidences[]",
-        "output_schema": "knowledge_base{adaptive_schema,competitor_profiles,offering_structures,pricing_models,target_users,user_voices}",
-    },
-    "analyst": {
-        "input_schema": "knowledge_base + evidences[] + qa_result",
-        "output_schema": "claims[] with evidence_ids",
+    "analysis_integration": {
+        "input_schema": "Evidence[] + stage_qa_result",
+        "output_schema": "Evidence[] | ClueSnapshot[] | DimensionSummary{} | KnowledgeBase | Claim[] | VerificationResult[] + workflow artifact",
     },
     "writer": {
         "input_schema": "claims[] + knowledge_base + evidences[] + qa_result",
         "output_schema": "markdown report with [evidence_id] citations",
     },
     "qa": {
-        "input_schema": "claims[] + report + knowledge_base + evidences[]",
-        "output_schema": "qa_result{passed,score,issues,next_node,comparison}",
+        "input_schema": "stage output + qa_target + current_stage",
+        "output_schema": "stage_qa_result | qa_result {passed,score,issues,next_node,target_stage,comparison} + workflow_runtime QA transition",
     },
 }
 

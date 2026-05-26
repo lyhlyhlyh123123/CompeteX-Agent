@@ -1,12 +1,8 @@
 import axios from "axios";
 import {
-  Activity,
-  Bell,
   BookOpen,
-  Bot,
   CheckCircle2,
   CircleDot,
-  Database,
   Download,
   FileText,
   Gauge,
@@ -14,12 +10,8 @@ import {
   Grid2X2,
   History,
   Loader2,
-  MessageSquareText,
   Plus,
-  Search,
   SendHorizontal,
-  Settings,
-  ShieldCheck,
   Trash2,
   Upload,
   UsersRound,
@@ -31,7 +23,7 @@ import type { ReactNode } from "react";
 const API_BASE = import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8000";
 
 type Mode = "product_manager" | "founder";
-type Page = "dashboard" | "collaboration" | "knowledge" | "logs";
+type Page = "dashboard" | "collaboration" | "knowledge" | "report" | "logs";
 
 type Task = {
   id: string;
@@ -651,7 +643,6 @@ function Workbench() {
           onNew={() => setShowNew(true)}
         />
         <section className="min-w-0">
-          <Topbar />
           {error && <div className="mx-7 mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
           {showNew && (
             <NewAnalysisModal
@@ -678,7 +669,6 @@ function Workbench() {
               activeCount={activeCount}
               completedCount={completedCount}
               metrics={metrics}
-              traces={traces}
               onNew={() => setShowNew(true)}
               onDelete={deleteAnalysis}
             />
@@ -714,6 +704,13 @@ function Workbench() {
               knowledge={knowledge}
               claims={claims}
               report={report}
+            />
+          )}
+          {page === "report" && (
+            <ReportPage
+              task={selectedTask}
+              evidences={evidences}
+              report={report}
               onDownloadReport={downloadReport}
             />
           )}
@@ -737,6 +734,7 @@ function Sidebar({
     ["dashboard", "Dashboard", <Grid2X2 size={18} />],
     ["collaboration", "Collaboration Hub", <UsersRound size={18} />],
     ["knowledge", "Knowledge Base", <BookOpen size={18} />],
+    ["report", "Report", <FileText size={18} />],
     ["logs", "Logs", <History size={18} />],
   ];
   return (
@@ -763,32 +761,10 @@ function Sidebar({
           </button>
         ))}
       </nav>
-      <div className="mt-auto flex items-center gap-3 border-t border-slate-100 pt-5">
-        <div className="grid h-9 w-9 place-items-center rounded-full bg-blue-800 text-sm font-bold text-white">A</div>
-        <div>
-          <p className="text-sm font-semibold">Admin User</p>
-          <p className="text-xs text-slate-500">Role: Analyst</p>
-        </div>
-      </div>
     </aside>
   );
 }
 
-function Topbar() {
-  return (
-    <header className="flex h-16 items-center justify-between border-b border-slate-200 bg-white px-7">
-      <div className="relative w-[380px]">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-        <input className="h-9 w-full rounded-sm border border-slate-200 bg-slate-50 pl-10 pr-3 text-sm outline-none focus:border-blue-500" placeholder="Search insights..." />
-      </div>
-      <div className="flex items-center gap-5 text-slate-600">
-        <Bell size={19} />
-        <Settings size={20} />
-        <div className="grid h-8 w-8 place-items-center rounded-full bg-slate-900 text-xs font-bold text-white">AI</div>
-      </div>
-    </header>
-  );
-}
 
 function Dashboard({
   tasks,
@@ -797,7 +773,6 @@ function Dashboard({
   activeCount,
   completedCount,
   metrics,
-  traces,
   onNew,
   onDelete,
 }: {
@@ -807,7 +782,6 @@ function Dashboard({
   activeCount: number;
   completedCount: number;
   metrics: Metrics | null;
-  traces: Trace[];
   onNew: () => void;
   onDelete: (id: string) => void;
 }) {
@@ -834,59 +808,51 @@ function Dashboard({
         <MetricMini label="Token" value={metrics?.token_total ?? 0} />
       </div>
 
-      <div className="mt-8 grid grid-cols-[minmax(0,1fr)_300px] gap-7">
-        <div>
-          <h3 className="mb-4 text-xl font-bold">竞品分析任务</h3>
-          <div className="grid grid-cols-2 gap-4">
-            {!tasks.length && (
-              <button onClick={onNew} className="min-h-44 border border-dashed border-blue-300 bg-white p-5 text-left shadow-sm hover:border-blue-600 hover:bg-blue-50/50">
-                <div className="grid h-10 w-10 place-items-center rounded-sm bg-blue-800 text-white">
-                  <Plus size={20} />
+      <div className="mt-8">
+        <h3 className="mb-4 text-xl font-bold">竞品分析任务</h3>
+        <div className="grid grid-cols-2 gap-4">
+          {!tasks.length && (
+            <button onClick={onNew} className="min-h-44 border border-dashed border-blue-300 bg-white p-5 text-left shadow-sm hover:border-blue-600 hover:bg-blue-50/50">
+              <div className="grid h-10 w-10 place-items-center rounded-sm bg-blue-800 text-white">
+                <Plus size={20} />
+              </div>
+              <p className="mt-4 font-bold text-slate-900">添加竞品分析任务</p>
+              <p className="mt-2 text-sm leading-6 text-slate-500">输入调研需求、目标产品和竞品，系统会生成问卷、访谈提纲并进入 Agent 流程。</p>
+            </button>
+          )}
+          {tasks.map((task) => (
+            <button
+              key={task.id}
+              onClick={() => setSelectedId(task.id)}
+              className={`group border bg-white p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${task.id === selectedId ? "border-blue-600" : "border-slate-200"}`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="font-bold text-slate-900">{task.target_product}</p>
+                  <p className="mt-1 text-xs text-slate-500">{modeText[task.analysis_mode]} · {task.industry}</p>
                 </div>
-                <p className="mt-4 font-bold text-slate-900">添加竞品分析任务</p>
-                <p className="mt-2 text-sm leading-6 text-slate-500">输入调研需求、目标产品和竞品，系统会生成问卷、访谈提纲并进入 Agent 流程。</p>
-              </button>
-            )}
-            {tasks.map((task) => (
-              <button
-                key={task.id}
-                onClick={() => setSelectedId(task.id)}
-                className={`group border bg-white p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:shadow-md ${task.id === selectedId ? "border-blue-600" : "border-slate-200"}`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="font-bold text-slate-900">{task.target_product}</p>
-                    <p className="mt-1 text-xs text-slate-500">{modeText[task.analysis_mode]} · {task.industry}</p>
-                  </div>
-                  <span className="rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">{statusText[task.status] ?? task.status}</span>
-                </div>
-                <p className="mt-4 line-clamp-2 text-sm leading-6 text-slate-600">{task.analysis_goal || "暂无调研目标"}</p>
-                <div className="mt-4 flex items-center justify-between">
-                  <span className="text-xs text-slate-500">竞品：{task.competitors.slice(0, 3).join(" / ")}</span>
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onDelete(task.id);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") onDelete(task.id);
-                    }}
-                    className="grid h-8 w-8 place-items-center rounded text-slate-400 hover:bg-red-50 hover:text-red-600"
-                  >
-                    <Trash2 size={16} />
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-        <div>
-          <h3 className="mb-4 text-xl font-bold">近期活动</h3>
-          <div className="border border-slate-200 bg-white p-4 shadow-sm">
-            <ActivityList traces={traces} />
-          </div>
+                <span className="rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">{statusText[task.status] ?? task.status}</span>
+              </div>
+              <p className="mt-4 line-clamp-2 text-sm leading-6 text-slate-600">{task.analysis_goal || "暂无调研目标"}</p>
+              <div className="mt-4 flex items-center justify-between">
+                <span className="text-xs text-slate-500">竞品：{task.competitors.slice(0, 3).join(" / ")}</span>
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onDelete(task.id);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") onDelete(task.id);
+                  }}
+                  className="grid h-8 w-8 place-items-center rounded text-slate-400 hover:bg-red-50 hover:text-red-600"
+                >
+                  <Trash2 size={16} />
+                </span>
+              </div>
+            </button>
+          ))}
         </div>
       </div>
     </div>
@@ -931,14 +897,9 @@ function CollaborationHub({
   onStartAnalysis: () => void;
 }) {
   return (
-    <div className="grid h-[calc(100vh-4rem)] grid-cols-[minmax(0,1fr)_360px]">
+    <div className="min-h-[calc(100vh-4rem)]">
       <div className="relative overflow-auto bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] p-8">
-        <div className="absolute left-8 top-4 flex border border-slate-200 bg-white shadow-sm">
-          <IconButton icon={<Search size={16} />} />
-          <IconButton icon={<Activity size={16} />} />
-          <IconButton icon={<GitBranch size={16} />} />
-        </div>
-        <div className="mt-24 min-w-[920px]">
+        <div className="mt-8 min-w-[920px]">
           <FlowCanvas traces={traces} />
           {uploadNotice && (
             <div className="mb-4 border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
@@ -990,21 +951,6 @@ function CollaborationHub({
           )}
         </div>
       </div>
-      <aside className="border-l border-slate-200 bg-white">
-        <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5">
-          <h2 className="flex items-center gap-2 text-lg font-bold">
-            <MessageSquareText size={20} className="text-blue-700" />
-            Agent Message Flow
-          </h2>
-          <Settings size={18} className="text-slate-400" />
-        </div>
-        <div className="grid gap-4 overflow-auto p-4">
-          {traces.slice(-8).map((trace, index) => (
-            <MessageCard key={`${trace.created_at}-${index}`} trace={trace} active={index === traces.slice(-8).length - 1} />
-          ))}
-          {!traces.length && <p className="text-sm text-slate-500">添加竞品分析任务后，Agent 消息会显示在这里。</p>}
-        </div>
-      </aside>
     </div>
   );
 }
@@ -1018,7 +964,6 @@ function KnowledgeBase({
   knowledge,
   claims,
   report,
-  onDownloadReport,
 }: {
   task?: Task;
   researchPlan: Record<string, unknown>;
@@ -1028,16 +973,11 @@ function KnowledgeBase({
   knowledge: Knowledge[];
   claims: Claim[];
   report: Report | null;
-  onDownloadReport: () => void;
 }) {
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] px-7 py-6">
       <div className="mb-6 flex items-center justify-between">
         <h2 className="text-2xl font-black">知识库视图 (Knowledge Base Schema)</h2>
-        <div className="flex gap-2">
-          <button className="rounded-sm border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600">高级筛选</button>
-          <button onClick={onDownloadReport} className="rounded-sm bg-blue-800 px-4 py-2 text-sm font-bold text-white">导出报告</button>
-        </div>
       </div>
       <div className="mb-6 flex gap-4 border border-slate-200 bg-white p-4 shadow-sm">
         <FilterPill label="竞品" value={task?.competitors.join(" / ") || "全部"} />
@@ -1070,9 +1010,47 @@ function KnowledgeBase({
         <aside className="grid gap-5">
           <EvidenceStore evidences={evidences} />
           <SchemaSide title="结构化知识" items={knowledge.slice(0, 6).map((k) => ({ title: k.knowledge_type, sub: k.competitor || "global" }))} />
-          <SchemaSide title="报告状态" items={[{ title: report ? "已生成最终报告" : "等待生成报告", sub: report ? `QA ${report.qa_score}` : "Upload evidence first" }]} />
         </aside>
       </div>
+    </div>
+  );
+}
+
+function ReportPage({
+  task,
+  evidences,
+  report,
+  onDownloadReport,
+}: {
+  task?: Task;
+  evidences: Evidence[];
+  report: Report | null;
+  onDownloadReport: () => void;
+}) {
+  return (
+    <div className="min-h-[calc(100vh-4rem)] bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] px-7 py-6">
+      <div className="mb-6 flex items-center justify-between">
+        <div>
+          <h2 className="text-2xl font-black">报告 (Report)</h2>
+          <p className="mt-1 text-sm text-slate-500">{task ? `${task.target_product} · QA ${report?.qa_score ?? "未生成"}` : "请先选择任务"}</p>
+        </div>
+        <div className="flex gap-2">
+          <button onClick={onDownloadReport} className="rounded-sm bg-blue-800 px-4 py-2 text-sm font-bold text-white">导出报告</button>
+        </div>
+      </div>
+      <div className="border border-slate-200 bg-white p-6 shadow-sm">
+        {report?.markdown_content ? (
+          <ReportViewer markdown={report.markdown_content} evidences={evidences} />
+        ) : (
+          <p className="text-sm text-slate-500">报告还没有生成。请先上传问卷/访谈结果或补充资料，然后点击"开始分析"。</p>
+        )}
+      </div>
+      {evidences.length > 0 && (
+        <div className="mt-6">
+          <h3 className="mb-3 text-lg font-bold">引用证据</h3>
+          <EvidenceStore evidences={evidences} />
+        </div>
+      )}
     </div>
   );
 }
@@ -1091,17 +1069,12 @@ function LogsView({
   agentMessages: AgentMessage[];
 }) {
   return (
-    <div className="grid min-h-[calc(100vh-4rem)] grid-cols-[minmax(0,1fr)_360px] gap-6 px-7 py-6">
-      <section className="overflow-auto">
-        <div className="mb-5 flex items-center gap-4">
-          <input className="h-10 w-[320px] rounded-sm border border-slate-200 bg-white px-4 text-sm outline-none" placeholder="Filter by Agent, Trace ID..." />
-          <span className="rounded bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-700">Live Trace</span>
-          <span className="rounded bg-red-50 px-3 py-2 text-sm font-semibold text-red-700">{qa.passed ? "正常" : "异常"}</span>
-        </div>
-        <div className="mb-6 grid grid-cols-2 gap-4">
-          <div className="border border-slate-200 bg-white p-4 shadow-sm">
-            <h3 className="font-bold">Tool Calls</h3>
-            <div className="mt-3 grid gap-2">
+    <div className="flex h-[calc(100vh-4rem)] flex-col px-7 py-4">
+      <div className="min-h-0 flex-1 grid grid-cols-2 grid-rows-2 gap-4">
+        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
+          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">Tool Calls</h3>
+          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
+            <div className="grid gap-2">
               {toolCalls.length ? toolCalls.slice(-6).reverse().map((call, index) => (
                 <div key={`${call.created_at}-${index}`} className="border border-slate-100 bg-slate-50 p-3 text-sm">
                   <div className="flex items-center justify-between">
@@ -1113,9 +1086,11 @@ function LogsView({
               )) : <p className="text-sm text-slate-500">暂无工具调用。</p>}
             </div>
           </div>
-          <div className="border border-slate-200 bg-white p-4 shadow-sm">
-            <h3 className="font-bold">Agent Messages</h3>
-            <div className="mt-3 grid gap-2">
+        </div>
+        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
+          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">Agent Messages</h3>
+          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
+            <div className="grid gap-2">
               {agentMessages.length ? agentMessages.slice(-6).reverse().map((message, index) => (
                 <div key={`${message.created_at}-${index}`} className="border border-slate-100 bg-slate-50 p-3 text-sm">
                   <div className="flex items-center justify-between">
@@ -1133,55 +1108,46 @@ function LogsView({
             </div>
           </div>
         </div>
-        <div className="grid gap-4">
-          {traces.map((trace, index) => (
-            <article key={`${trace.created_at}-${index}`} className={`border bg-white shadow-sm ${index === traces.length - 1 ? "border-blue-500" : "border-slate-200"}`}>
-              <header className="flex items-center justify-between border-b border-slate-100 bg-blue-50/60 px-4 py-3">
-                <div className="flex items-center gap-3">
-                  <span className="font-mono text-sm text-slate-500">{formatTraceTime(trace.created_at)}</span>
-                  <span className="rounded bg-blue-700 px-2 py-1 text-xs font-bold text-white">{trace.agent_name}</span>
+        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
+          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">QA 版本对比</h3>
+          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
+            <div className="grid gap-2">
+              {metrics?.qa_versions?.length ? metrics.qa_versions.map((item) => (
+                <div key={item.version} className="border border-slate-100 bg-slate-50 p-3 text-xs leading-5">
+                  <div className="flex items-center justify-between">
+                    <strong>v{item.version} · {item.score}分</strong>
+                    <span className={item.passed ? "text-emerald-700" : "text-red-600"}>{item.passed ? "通过" : `打回 ${item.next_node || "-"}`}</span>
+                  </div>
+                  <p className="mt-1 text-slate-500">问题 {item.issue_count} 个 · {item.comparison?.improvement_summary || "暂无对比"}</p>
                 </div>
-                <span className="text-xs font-semibold text-slate-500">ID: trc-{index + 1}</span>
-              </header>
-              <div className="p-4">
-                <p className="mb-2 text-sm font-semibold text-slate-700">决策过程 (Thinking Chain)</p>
-                <pre className="whitespace-pre-wrap border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-700">{JSON.stringify(trace.output_json, null, 2)}</pre>
-              </div>
-            </article>
-          ))}
-        </div>
-      </section>
-      <aside className="border-l border-slate-200 bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] pl-6">
-        <h2 className="mb-5 text-xl font-black">追踪树视图 (Trace Tree)</h2>
-        <TraceTree traces={traces} />
-        <div className="mt-6 border border-slate-200 bg-white p-4 shadow-sm">
-          <h3 className="font-bold">指标</h3>
-          <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
-            <MetricMini label="Trace" value={metrics?.trace_count ?? 0} />
-            <MetricMini label="QA" value={metrics?.qa_score ?? 0} />
-            <MetricMini label="Evidence" value={metrics?.evidence_count ?? 0} />
-            <MetricMini label="Claims" value={metrics?.claim_count ?? 0} />
-            <MetricMini label="证据覆盖" value={`${metrics?.evidence_coverage_rate ?? 0}%`} />
-            <MetricMini label="引用覆盖" value={`${metrics?.citation_coverage_rate ?? 0}%`} />
-            <MetricMini label="人工补充" value={`${metrics?.manual_supplement_rate ?? 0}%`} />
-            <MetricMini label="平均耗时" value={`${Math.round(metrics?.avg_analysis_latency_ms ?? 0)}ms`} />
+              )) : <p className="text-sm text-slate-500">暂无 QA 版本。</p>}
+            </div>
           </div>
         </div>
-        <div className="mt-6 border border-slate-200 bg-white p-4 shadow-sm">
-          <h3 className="font-bold">QA 版本对比</h3>
-          <div className="mt-3 grid gap-2">
-            {metrics?.qa_versions?.length ? metrics.qa_versions.map((item) => (
-              <div key={item.version} className="border border-slate-100 bg-slate-50 p-3 text-xs leading-5">
-                <div className="flex items-center justify-between">
-                  <strong>v{item.version} · {item.score}分</strong>
-                  <span className={item.passed ? "text-emerald-700" : "text-red-600"}>{item.passed ? "通过" : `打回 ${item.next_node || "-"}`}</span>
-                </div>
-                <p className="mt-1 text-slate-500">问题 {item.issue_count} 个 · {item.comparison?.improvement_summary || "暂无对比"}</p>
-              </div>
-            )) : <p className="text-sm text-slate-500">暂无 QA 版本。</p>}
+        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
+          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">orchestrator 调度</h3>
+          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
+            <div className="grid gap-2">
+              {traces.length ? traces.map((trace, index) => (
+                <article key={`${trace.created_at}-${index}`} className={`border ${index === traces.length - 1 ? "border-blue-500" : "border-slate-200"}`}>
+                  <header className="flex items-center justify-between border-b border-slate-100 bg-blue-50/60 px-3 py-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-slate-500">{formatTraceTime(trace.created_at)}</span>
+                      <span className="rounded bg-blue-700 px-1.5 py-0.5 text-[11px] font-bold text-white">{trace.agent_name}</span>
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">trc-{index + 1}</span>
+                  </header>
+                  <div className="max-h-48 overflow-auto">
+                    <div className="p-3">
+                      <pre className="whitespace-pre-wrap text-sm leading-5 text-slate-700">{JSON.stringify(trace.output_json, null, 2)}</pre>
+                    </div>
+                  </div>
+                </article>
+              )) : <p className="text-sm text-slate-500">暂无调度记录。</p>}
+            </div>
           </div>
         </div>
-      </aside>
+      </div>
     </div>
   );
 }
@@ -1374,23 +1340,6 @@ function MessageCard({ trace, active }: { trace: Trace; active: boolean }) {
   );
 }
 
-function ActivityList({ traces }: { traces: Trace[] }) {
-  const recent = traces.slice(-6).reverse();
-  if (!recent.length) return <p className="text-sm text-slate-500">暂无活动。</p>;
-  return (
-    <div className="grid gap-4">
-      {recent.map((trace, index) => (
-        <div key={`${trace.created_at}-${index}`} className="flex gap-3">
-          <span className="mt-1 h-2 w-2 rounded-full bg-blue-700" />
-          <div>
-            <p className="text-sm leading-5 text-slate-700">{trace.output_json.content || trace.agent_name}</p>
-            <p className="mt-1 text-xs font-semibold text-slate-500">{trace.agent_name}</p>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function SchemaCard({ title, meta, body, color }: { title: string; meta: string; body: string; color: "blue" | "violet" | "emerald" | "slate" }) {
   const colorClass = {
@@ -1479,23 +1428,6 @@ function EvidenceStore({ evidences }: { evidences: Evidence[] }) {
   );
 }
 
-function TraceTree({ traces }: { traces: Trace[] }) {
-  const agents = workflow.filter(([agent]) => traces.some((trace) => trace.agent_name === agent)).slice(0, 7);
-  if (!agents.length) return <p className="text-sm text-slate-500">暂无追踪树。</p>;
-  return (
-    <div className="grid justify-items-center gap-4">
-      {agents.map(([agent, title], index) => (
-        <div key={agent} className="relative">
-          {index > 0 && <div className="absolute -top-4 left-1/2 h-4 border-l border-slate-300" />}
-          <div className="w-56 border-l-4 border-blue-700 bg-white p-3 shadow-sm">
-            <p className="text-sm font-bold text-blue-800">{title}</p>
-            <p className="mt-1 text-xs text-slate-500">{agent}</p>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function FilterPill({ label, value }: { label: string; value: string }) {
   return (
@@ -1524,9 +1456,6 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function IconButton({ icon }: { icon: ReactNode }) {
-  return <button className="grid h-12 w-12 place-items-center border-r border-slate-200 text-slate-500 last:border-r-0 hover:bg-slate-50">{icon}</button>;
-}
 
 function PublicSurveyPage({ taskId }: { taskId: string }) {
   const [loading, setLoading] = useState(true);

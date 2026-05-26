@@ -15,6 +15,15 @@ outputs/
 logs/
 *.log
 .DS_Store
+Thumbs.db
+desktop.ini
+
+# Python build/cache artifacts
+*.egg-info/
+*.egg
+*.whl
+.pytest_cache/
+.ruff_cache/
 
 # local/private docs and competition drafting notes
 docs/
