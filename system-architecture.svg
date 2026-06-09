@@ -1,0 +1,181 @@
+<svg width="1400" height="900" viewBox="0 0 1400 900" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+  <title id="title">CompeteX-Agent 系统架构图</title>
+  <desc id="desc">展示前端、后端、Agent 编排层、模型层、数据层及外部服务之间的调用关系。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#334155" />
+    </marker>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.12" />
+    </filter>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 34px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 15px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #64748b; }
+      .layer-title { font: 700 20px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #0f172a; }
+      .box-title { font: 700 17px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #0f172a; }
+      .box-text { font: 400 13px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #475569; }
+      .small { font: 400 12px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #64748b; }
+      .label { font: 600 12px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #334155; }
+      .panel { stroke-width: 1.5; rx: 22; filter: url(#shadow); }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.4; rx: 15; filter: url(#shadow); }
+      .agent { fill: #ffffff; stroke: #93c5fd; stroke-width: 1.4; rx: 13; }
+      .arrow { stroke: #334155; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .arrow-light { stroke: #64748b; stroke-width: 1.7; fill: none; marker-end: url(#arrow); stroke-dasharray: 6 5; }
+      .arrow-data { stroke: #0f766e; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .tag { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1; rx: 9; }
+      .tag-text { font: 600 12px 'Microsoft YaHei', 'PingFang SC', Arial, sans-serif; fill: #1d4ed8; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1400" height="900" />
+
+  <text x="700" y="48" text-anchor="middle" class="title">CompeteX-Agent 系统架构图</text>
+  <text x="700" y="76" text-anchor="middle" class="subtitle">前端、后端、Agent 编排层、模型层、数据层及外部服务调用关系</text>
+
+  <!-- Frontend layer -->
+  <rect x="60" y="120" width="260" height="660" fill="#e0f2fe" stroke="#7dd3fc" class="panel" />
+  <text x="190" y="153" text-anchor="middle" class="layer-title">前端层</text>
+
+  <rect x="95" y="205" width="190" height="105" class="card" />
+  <text x="190" y="238" text-anchor="middle" class="box-title">用户 / 评委</text>
+  <text x="190" y="264" text-anchor="middle" class="box-text">创建任务</text>
+  <text x="190" y="285" text-anchor="middle" class="box-text">查看报告 / 审核反馈</text>
+
+  <rect x="95" y="390" width="190" height="130" class="card" />
+  <text x="190" y="424" text-anchor="middle" class="box-title">Web 前端</text>
+  <text x="190" y="450" text-anchor="middle" class="box-text">React + TypeScript</text>
+  <text x="190" y="471" text-anchor="middle" class="box-text">Vite + Tailwind CSS</text>
+  <text x="190" y="492" text-anchor="middle" class="box-text">Axios 调用 API</text>
+
+  <rect x="95" y="600" width="190" height="110" class="card" />
+  <text x="190" y="634" text-anchor="middle" class="box-title">可视化界面</text>
+  <text x="190" y="660" text-anchor="middle" class="box-text">FlowCanvas</text>
+  <text x="190" y="681" text-anchor="middle" class="box-text">Collaboration Hub</text>
+
+  <!-- Backend layer -->
+  <rect x="380" y="120" width="270" height="660" fill="#dcfce7" stroke="#86efac" class="panel" />
+  <text x="515" y="153" text-anchor="middle" class="layer-title">后端服务层</text>
+
+  <rect x="420" y="215" width="190" height="125" class="card" />
+  <text x="515" y="249" text-anchor="middle" class="box-title">FastAPI 后端</text>
+  <text x="515" y="275" text-anchor="middle" class="box-text">Python + Uvicorn</text>
+  <text x="515" y="296" text-anchor="middle" class="box-text">REST API</text>
+  <text x="515" y="317" text-anchor="middle" class="box-text">任务 / 报告 / 审核接口</text>
+
+  <rect x="420" y="405" width="190" height="120" class="card" />
+  <text x="515" y="439" text-anchor="middle" class="box-title">业务服务</text>
+  <text x="515" y="465" text-anchor="middle" class="box-text">Task Router</text>
+  <text x="515" y="486" text-anchor="middle" class="box-text">Parser Service</text>
+  <text x="515" y="507" text-anchor="middle" class="box-text">CRUD / Session</text>
+
+  <rect x="420" y="600" width="190" height="110" class="card" />
+  <text x="515" y="634" text-anchor="middle" class="box-title">结构化校验</text>
+  <text x="515" y="660" text-anchor="middle" class="box-text">Pydantic Schema</text>
+  <text x="515" y="681" text-anchor="middle" class="box-text">SQLAlchemy ORM</text>
+
+  <!-- Agent layer -->
+  <rect x="700" y="120" width="370" height="660" fill="#ede9fe" stroke="#c4b5fd" class="panel" />
+  <text x="885" y="153" text-anchor="middle" class="layer-title">Agent 编排层</text>
+
+  <rect x="735" y="190" width="300" height="88" class="card" />
+  <text x="885" y="224" text-anchor="middle" class="box-title">LangGraph + Orchestrator</text>
+  <text x="885" y="250" text-anchor="middle" class="box-text">基于 AgentState 的 DAG 状态流转</text>
+
+  <rect x="735" y="315" width="135" height="70" class="agent" />
+  <text x="802" y="345" text-anchor="middle" class="box-title">Planner</text>
+  <text x="802" y="367" text-anchor="middle" class="small">计划 / task_schema</text>
+
+  <rect x="900" y="315" width="135" height="70" class="agent" />
+  <text x="967" y="345" text-anchor="middle" class="box-title">Collection</text>
+  <text x="967" y="367" text-anchor="middle" class="small">问卷 / 访谈 / 搜索</text>
+
+  <rect x="735" y="420" width="135" height="70" class="agent" />
+  <text x="802" y="450" text-anchor="middle" class="box-title">Analysis</text>
+  <text x="802" y="472" text-anchor="middle" class="small">抽取 / 聚合 / 结论</text>
+
+  <rect x="900" y="420" width="135" height="70" class="agent" />
+  <text x="967" y="450" text-anchor="middle" class="box-title">QA Agent</text>
+  <text x="967" y="472" text-anchor="middle" class="small">质检 / 打回</text>
+
+  <rect x="735" y="525" width="135" height="70" class="agent" />
+  <text x="802" y="555" text-anchor="middle" class="box-title">Writer</text>
+  <text x="802" y="577" text-anchor="middle" class="small">Markdown 报告</text>
+
+  <rect x="900" y="525" width="135" height="70" class="agent" />
+  <text x="967" y="555" text-anchor="middle" class="box-title">Feedback</text>
+  <text x="967" y="577" text-anchor="middle" class="small">审核反馈重写</text>
+
+  <rect x="735" y="650" width="300" height="75" class="card" />
+  <text x="885" y="681" text-anchor="middle" class="box-title">Agent Trace</text>
+  <text x="885" y="705" text-anchor="middle" class="box-text">Agent Run / Tool Call / Message / QA Result</text>
+
+  <!-- Model and external services layer -->
+  <rect x="1120" y="120" width="220" height="660" fill="#ffedd5" stroke="#fdba74" class="panel" />
+  <text x="1230" y="153" text-anchor="middle" class="layer-title">模型层 / 外部服务</text>
+
+  <rect x="1145" y="220" width="170" height="120" class="card" />
+  <text x="1230" y="254" text-anchor="middle" class="box-title">大模型服务</text>
+  <text x="1230" y="280" text-anchor="middle" class="box-text">火山方舟 Ark</text>
+  <text x="1230" y="301" text-anchor="middle" class="box-text">OpenAI-compatible</text>
+  <text x="1230" y="322" text-anchor="middle" class="box-text">JSON / 结构化输出</text>
+
+  <rect x="1145" y="405" width="170" height="110" class="card" />
+  <text x="1230" y="439" text-anchor="middle" class="box-title">Tavily Search</text>
+  <text x="1230" y="465" text-anchor="middle" class="box-text">公开网页搜索</text>
+  <text x="1230" y="486" text-anchor="middle" class="box-text">官网 / 社区 / 文章</text>
+
+  <rect x="1145" y="590" width="170" height="110" class="card" />
+  <text x="1230" y="624" text-anchor="middle" class="box-title">用户上传资料</text>
+  <text x="1230" y="650" text-anchor="middle" class="box-text">PDF / Word / Excel</text>
+  <text x="1230" y="671" text-anchor="middle" class="box-text">外部报告 / 数据</text>
+
+  <!-- Data layer -->
+  <rect x="380" y="805" width="690" height="65" fill="#f1f5f9" stroke="#cbd5e1" class="panel" />
+  <text x="410" y="842" class="layer-title">数据层</text>
+  <rect x="520" y="821" width="150" height="34" class="tag" />
+  <text x="595" y="843" text-anchor="middle" class="tag-text">PostgreSQL 16</text>
+  <rect x="690" y="821" width="165" height="34" class="tag" />
+  <text x="772" y="843" text-anchor="middle" class="tag-text">Evidence / Claim</text>
+  <rect x="875" y="821" width="160" height="34" class="tag" />
+  <text x="955" y="843" text-anchor="middle" class="tag-text">Report / Trace</text>
+
+  <!-- Arrows -->
+  <path class="arrow" d="M190 310 L190 390" />
+  <path class="arrow" d="M285 455 C325 455, 360 280, 420 280" />
+  <text x="333" y="345" text-anchor="middle" class="label">REST API</text>
+
+  <path class="arrow" d="M610 280 C650 280, 680 234, 735 234" />
+  <text x="670" y="244" text-anchor="middle" class="label">启动工作流</text>
+
+  <path class="arrow" d="M885 278 L885 303" />
+  <path class="arrow-light" d="M870 350 L900 350" />
+  <path class="arrow-light" d="M967 385 C967 405, 865 400, 830 420" />
+  <path class="arrow-light" d="M870 455 L900 455" />
+  <path class="arrow-light" d="M967 490 C967 515, 870 510, 830 525" />
+  <path class="arrow-light" d="M870 560 L900 560" />
+  <path class="arrow-light" d="M967 595 C985 625, 1020 642, 1035 675" />
+  <path class="arrow-light" d="M885 595 L885 650" />
+
+  <path class="arrow" d="M1035 280 C1075 280, 1100 280, 1145 280" />
+  <text x="1090" y="264" text-anchor="middle" class="label">LLM 调用</text>
+
+  <path class="arrow" d="M1035 460 C1075 460, 1100 460, 1145 460" />
+  <text x="1090" y="444" text-anchor="middle" class="label">搜索</text>
+
+  <path class="arrow" d="M1145 645 C1090 645, 1062 560, 1035 560" />
+  <text x="1096" y="614" text-anchor="middle" class="label">资料解析</text>
+
+  <path class="arrow-data" d="M515 710 L515 805" />
+  <path class="arrow-data" d="M885 725 L885 805" />
+  <text x="710" y="790" text-anchor="middle" class="label">持久化任务、证据、报告、Trace</text>
+
+  <path class="arrow" d="M735 688 C650 688, 640 465, 610 465" />
+  <text x="660" y="595" text-anchor="middle" class="label">运行记录</text>
+
+  <path class="arrow" d="M735 560 C635 560, 628 655, 610 655" />
+  <text x="670" y="630" text-anchor="middle" class="label">报告返回</text>
+
+  <path class="arrow" d="M420 655 C360 655, 335 655, 285 655" />
+  <text x="350" y="638" text-anchor="middle" class="label">状态 / 报告展示</text>
+</svg>

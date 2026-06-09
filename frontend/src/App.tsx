@@ -2,7 +2,7 @@ import axios from "axios";
 import {
   BookOpen,
   CheckCircle2,
-  CircleDot,
+  Database,
   Download,
   FileText,
   Gauge,
@@ -17,13 +17,13 @@ import {
   UsersRound,
   Zap,
 } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "http://127.0.0.1:8000";
 
 type Mode = "product_manager" | "founder";
-type Page = "dashboard" | "collaboration" | "knowledge" | "report" | "logs";
+type Page = "dashboard" | "collaboration" | "knowledge" | "evidence" | "report" | "logs";
 
 type Task = {
   id: string;
@@ -35,6 +35,8 @@ type Task = {
   analysis_goal: string;
   status: string;
   created_at: string;
+  rework_status?: string;
+  rework_error?: string;
 };
 
 type QA = {
@@ -105,7 +107,7 @@ type Trace = {
   agent_name: string;
   status: string;
   created_at: string;
-  output_json: { agent?: string; type?: string; content?: string; source_id?: string };
+  output_json: { agent?: string; type?: string; content?: string; source_id?: string; stage?: string };
 };
 
 type Metrics = {
@@ -143,22 +145,6 @@ type ToolCall = {
   created_at: string;
   input_json: Record<string, unknown>;
   output_json: Record<string, unknown>;
-};
-
-type AgentMessage = {
-  from_agent: string;
-  to_agent: string;
-  message_type: string;
-  payload: {
-    content?: string;
-    action?: { reason?: string; action?: string; target?: string; payload?: Record<string, unknown> };
-    input?: Record<string, unknown>;
-    output?: Record<string, unknown>;
-    schema?: Record<string, unknown>;
-    target_schema?: Record<string, unknown>;
-    [key: string]: unknown;
-  };
-  created_at: string;
 };
 
 type SurveyResponse = {
@@ -326,8 +312,18 @@ function Workbench() {
   const [traces, setTraces] = useState<Trace[]>([]);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
-  const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([]);
   const [surveyResponses, setSurveyResponses] = useState<SurveyResponse[]>([]);
+  const [reworking, setReworking] = useState(false);
+  const [reworkReportVersion, setReworkReportVersion] = useState(0);
+  const reworkTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function startReworkTimeout() {
+    if (reworkTimeoutRef.current) clearTimeout(reworkTimeoutRef.current);
+    reworkTimeoutRef.current = setTimeout(() => {
+      setReworking(false);
+      setError("改写超时，请刷新后重试。");
+    }, 120_000);
+  }
   const [interviewSessions, setInterviewSessions] = useState<InterviewSession[]>([]);
 
   const selectedTask = useMemo(() => tasks.find((task) => task.id === selectedId), [tasks, selectedId]);
@@ -338,6 +334,14 @@ function Workbench() {
   async function refreshTasks() {
     const { data } = await axios.get<Task[]>(`${API_BASE}/api/tasks`);
     setTasks(data);
+    // Detect rework failure from server
+    if (reworking) {
+      const current = data.find((t) => t.id === selectedId);
+      if (current?.rework_error) {
+        setReworking(false);
+        setError(`改写失败：${current.rework_error}`);
+      }
+    }
     if (!data.some((task) => task.id === selectedId)) {
       setSelectedId(data[0]?.id ?? "");
       if (!data.length) clearDetails();
@@ -346,7 +350,7 @@ function Workbench() {
 
   async function refreshDetails(taskId = selectedId) {
     if (!taskId) return;
-    const [surveyRes, interviewRes, evidenceRes, knowledgeRes, claimsRes, reportRes, qaRes, traceRes, metricsRes, toolRes, messageRes, responseRes, interviewSessionRes] = await Promise.allSettled([
+    const [surveyRes, interviewRes, evidenceRes, knowledgeRes, claimsRes, reportRes, qaRes, traceRes, metricsRes, toolRes, responseRes, interviewSessionRes] = await Promise.allSettled([
       axios.get<{ questions: SurveyQuestion[]; qa?: QA }>(`${API_BASE}/api/tasks/${taskId}/survey`),
       axios.get<{ guide: InterviewQuestion[]; qa?: QA }>(`${API_BASE}/api/tasks/${taskId}/interview/guide`),
       axios.get<Evidence[]>(`${API_BASE}/api/tasks/${taskId}/evidences`),
@@ -357,7 +361,6 @@ function Workbench() {
       axios.get<Trace[]>(`${API_BASE}/api/tasks/${taskId}/traces`),
       axios.get<Metrics>(`${API_BASE}/api/tasks/${taskId}/metrics`),
       axios.get<ToolCall[]>(`${API_BASE}/api/tasks/${taskId}/tool-calls`),
-      axios.get<AgentMessage[]>(`${API_BASE}/api/tasks/${taskId}/messages`),
       axios.get<SurveyResponse[]>(`${API_BASE}/api/tasks/${taskId}/survey/responses`),
       axios.get<InterviewSession[]>(`${API_BASE}/api/tasks/${taskId}/interview/sessions`),
     ]);
@@ -366,7 +369,12 @@ function Workbench() {
     setEvidences(evidenceRes.status === "fulfilled" ? evidenceRes.value.data : []);
     setKnowledge(knowledgeRes.status === "fulfilled" ? knowledgeRes.value.data : []);
     setClaims(claimsRes.status === "fulfilled" ? claimsRes.value.data : []);
-    setReport(reportRes.status === "fulfilled" ? reportRes.value.data : null);
+    const newReport: Report | null = reportRes.status === "fulfilled" ? reportRes.value.data : null;
+    setReport(newReport);
+    if (reworking && newReport && newReport.version !== reworkReportVersion) {
+      setReworking(false);
+      if (reworkTimeoutRef.current) clearTimeout(reworkTimeoutRef.current);
+    }
     setQa(qaRes.status === "fulfilled" ? qaRes.value.data : emptyQA);
     if (traceRes.status === "fulfilled") {
       setTraces((current) => mergeTraces(current, traceRes.value.data));
@@ -375,7 +383,6 @@ function Workbench() {
     }
     setMetrics(metricsRes.status === "fulfilled" ? metricsRes.value.data : null);
     setToolCalls(toolRes.status === "fulfilled" ? toolRes.value.data : []);
-    setAgentMessages(messageRes.status === "fulfilled" ? messageRes.value.data : []);
     setSurveyResponses(responseRes.status === "fulfilled" ? responseRes.value.data : []);
     setInterviewSessions(interviewSessionRes.status === "fulfilled" ? interviewSessionRes.value.data : []);
   }
@@ -440,10 +447,11 @@ function Workbench() {
     setTraces([]);
     setMetrics(null);
     setToolCalls([]);
-    setAgentMessages([]);
     setSurveyResponses([]);
     setInterviewSessions([]);
     setUploadNotice("");
+    setReworking(false);
+    if (reworkTimeoutRef.current) clearTimeout(reworkTimeoutRef.current);
   }
 
   async function uploadFiles(kind: "survey" | "interview" | "document", files: FileList | null) {
@@ -474,6 +482,23 @@ function Workbench() {
       await axios.post(`${API_BASE}/api/tasks/${selectedId}/analyze`);
       await refreshTasks();
       setPage("collaboration");
+    } catch (err) {
+      setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
+    }
+  }
+
+  async function reviewReport(action: "approve" | "reject", feedback = "") {
+    if (!selectedId) return;
+    setError("");
+    try {
+      const { data } = await axios.post(`${API_BASE}/api/tasks/${selectedId}/review`, { action, feedback });
+      if (data.status === "rewriting") {
+        setReworkReportVersion(report?.version ?? 0);
+        setReworking(true);
+        startReworkTimeout();
+      }
+      await refreshTasks();
+      await refreshDetails();
     } catch (err) {
       setError(axios.isAxiosError(err) ? String(err.response?.data?.detail ?? err.message) : String(err));
     }
@@ -602,6 +627,7 @@ function Workbench() {
   }, []);
 
   useEffect(() => {
+    clearDetails();
     refreshDetails();
     const timer = window.setInterval(async () => {
       await refreshTasks();
@@ -683,8 +709,6 @@ function Workbench() {
               interviewSessions={interviewSessions}
               evidences={evidences}
               claims={claims}
-              report={report}
-              qa={qa}
               uploadNotice={uploadNotice}
               onDownloadSurvey={downloadSurvey}
               onDownloadInterview={downloadInterview}
@@ -692,21 +716,25 @@ function Workbench() {
               onUploadInterview={(files) => uploadFiles("interview", files)}
               onUploadDocument={(files) => uploadFiles("document", files)}
               onStartAnalysis={startAnalysis}
+              onReview={reviewReport}
+              reworking={reworking}
             />
           )}
-          {page === "knowledge" && (
-            <KnowledgeBase
-              task={selectedTask}
-              researchPlan={researchPlan}
-              survey={survey}
-              interview={interview}
-              evidences={evidences}
-              knowledge={knowledge}
-              claims={claims}
-              report={report}
-            />
-          )}
-          {page === "report" && (
+        {page === "knowledge" && (
+          <KnowledgeBase
+            task={selectedTask}
+            researchPlan={researchPlan}
+            survey={survey}
+            interview={interview}
+            evidences={evidences}
+            knowledge={knowledge}
+            claims={claims}
+          />
+        )}
+        {page === "evidence" && (
+          <EvidencePage evidences={evidences} />
+        )}
+        {page === "report" && (
             <ReportPage
               task={selectedTask}
               evidences={evidences}
@@ -714,7 +742,7 @@ function Workbench() {
               onDownloadReport={downloadReport}
             />
           )}
-          {page === "logs" && <LogsView traces={traces} qa={qa} metrics={metrics} toolCalls={toolCalls} agentMessages={agentMessages} />}
+          {page === "logs" && <LogsView traces={traces} qa={qa} metrics={metrics} />}
         </section>
       </div>
     </main>
@@ -733,8 +761,9 @@ function Sidebar({
   const items: Array<[Page, string, ReactNode]> = [
     ["dashboard", "Dashboard", <Grid2X2 size={18} />],
     ["collaboration", "Collaboration Hub", <UsersRound size={18} />],
-    ["knowledge", "Knowledge Base", <BookOpen size={18} />],
-    ["report", "Report", <FileText size={18} />],
+  ["knowledge", "Knowledge Base", <BookOpen size={18} />],
+  ["evidence", "Evidence", <Database size={18} />],
+  ["report", "Report", <FileText size={18} />],
     ["logs", "Logs", <History size={18} />],
   ];
   return (
@@ -868,8 +897,6 @@ function CollaborationHub({
   interviewSessions,
   evidences,
   claims,
-  report,
-  qa,
   uploadNotice,
   onDownloadSurvey,
   onDownloadInterview,
@@ -877,6 +904,8 @@ function CollaborationHub({
   onUploadInterview,
   onUploadDocument,
   onStartAnalysis,
+  onReview,
+  reworking,
 }: {
   task?: Task;
   traces: Trace[];
@@ -886,8 +915,6 @@ function CollaborationHub({
   interviewSessions: InterviewSession[];
   evidences: Evidence[];
   claims: Claim[];
-  report: Report | null;
-  qa: QA;
   uploadNotice: string;
   onDownloadSurvey: () => void;
   onDownloadInterview: () => void;
@@ -895,12 +922,62 @@ function CollaborationHub({
   onUploadInterview: (files: FileList | null) => void;
   onUploadDocument: (files: FileList | null) => void;
   onStartAnalysis: () => void;
+  onReview: (action: "approve" | "reject", feedback?: string) => Promise<void>;
+  reworking: boolean;
 }) {
+  const [reviewFeedback, setReviewFeedback] = useState("");
+  const [showRejectInput, setShowRejectInput] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+
   return (
     <div className="min-h-[calc(100vh-4rem)]">
       <div className="relative overflow-auto bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] p-8">
         <div className="mt-8 min-w-[920px]">
           <FlowCanvas traces={traces} />
+          {task?.status === "pending_review" && !reworking && (
+            <div className="mb-4 border border-amber-200 bg-amber-50 px-5 py-4 shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="font-bold text-amber-900">报告待审核</p>
+                  <p className="mt-1 text-sm text-amber-700">报告生成完成，请审核后决定是否发布或打回修改。</p>
+                </div>
+                <div className="flex items-center gap-3">
+                  {!showRejectInput ? (
+                    <>
+                      <button disabled={reviewing} onClick={async () => { setReviewing(true); await onReview("approve"); setReviewing(false); }} className="inline-flex h-9 items-center gap-1.5 rounded-sm bg-emerald-700 px-4 text-sm font-bold text-white hover:bg-emerald-800 disabled:bg-slate-300">
+                        <CheckCircle2 size={16} />
+                        {reviewing ? "提交中..." : "通过"}
+                      </button>
+                      <button disabled={reviewing} onClick={() => setShowRejectInput(true)} className="inline-flex h-9 items-center gap-1.5 rounded-sm border border-red-300 bg-white px-4 text-sm font-bold text-red-700 hover:bg-red-50 disabled:text-slate-300">
+                        打回
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <textarea value={reviewFeedback} onChange={(e) => setReviewFeedback(e.target.value)} placeholder="输入修改意见（选填）..." className="h-20 w-72 resize-none rounded-sm border border-slate-300 p-2 text-sm" />
+                      <button disabled={reviewing} onClick={async () => { setReviewing(true); await onReview("reject", reviewFeedback); setReviewing(false); setShowRejectInput(false); setReviewFeedback(""); }} className="inline-flex h-9 items-center gap-1.5 rounded-sm bg-red-700 px-4 text-sm font-bold text-white hover:bg-red-800 disabled:bg-slate-300">
+                        {reviewing ? "提交中..." : "确认打回"}
+                      </button>
+                      <button disabled={reviewing} onClick={() => { setShowRejectInput(false); setReviewFeedback(""); }} className="inline-flex h-9 items-center rounded-sm border border-slate-300 bg-white px-3 text-sm text-slate-600 hover:bg-slate-50 disabled:text-slate-300">
+                        取消
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+          {task?.status === "pending_review" && reworking && (
+            <div className="mb-4 border border-blue-200 bg-blue-50 px-5 py-4 shadow-sm">
+              <div className="flex items-center gap-3">
+                <div className="h-4 w-4 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+                <div>
+                  <p className="font-bold text-blue-900">报告改写中…</p>
+                  <p className="mt-1 text-sm text-blue-700">正在根据审核意见修改报告，完成后将再次进入待审核状态。</p>
+                </div>
+              </div>
+            </div>
+          )}
           {uploadNotice && (
             <div className="mb-4 border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
               {uploadNotice}
@@ -930,25 +1007,6 @@ function CollaborationHub({
               </div>
             </div>
           </div>
-          {report && (
-            <div className="mt-5 border border-slate-200 bg-white p-5 shadow-sm">
-              <div className="mb-3 flex items-center justify-between">
-                <h3 className="font-bold">Final Report</h3>
-                <span className="rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">QA {qa.score}</span>
-              </div>
-              <ReportViewer markdown={report.markdown_content} evidences={evidences} compact />
-              {evidences.length > 0 && (
-                <div className="mt-4 grid gap-2">
-                  {evidences.slice(0, 5).map((evidence) => (
-                    <div id={evidenceDomId(evidence.source_id)} key={evidence.source_id} className="scroll-mt-6 border border-slate-100 bg-slate-50 p-3 text-xs transition">
-                      <span className="font-mono font-bold text-blue-700">[{evidence.source_id}]</span>
-                      <span className="ml-2 text-slate-600">{evidence.title || evidence.dimension}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>
@@ -963,7 +1021,6 @@ function KnowledgeBase({
   evidences,
   knowledge,
   claims,
-  report,
 }: {
   task?: Task;
   researchPlan: Record<string, unknown>;
@@ -972,7 +1029,6 @@ function KnowledgeBase({
   evidences: Evidence[];
   knowledge: Knowledge[];
   claims: Claim[];
-  report: Report | null;
 }) {
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] px-7 py-6">
@@ -996,21 +1052,47 @@ function KnowledgeBase({
             <SchemaCard title="问卷设计" meta={`${survey.questions.length} questions`} body={survey.questions.map((q) => `${q.question_id}. ${q.question}`).join("\n")} color="violet" />
             <SchemaCard title="访谈提纲" meta={`${interview.guide.length} guide items`} body={interview.guide.map((q) => `${q.question_id}. ${q.question}`).join("\n")} color="emerald" />
             <SchemaCard title="分析结论" meta={`${claims.length} claims`} body={claims.map((c) => `${c.claim_id}: ${c.claim} [${c.evidence_ids.join(", ")}]`).join("\n")} color="slate" />
-            {report && (
-              <div className="border border-slate-200 bg-white p-5">
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="font-bold">可溯源报告</h3>
-                  <span className="rounded bg-blue-50 px-2 py-1 text-xs font-semibold text-blue-700">点击来源编号跳转证据</span>
-                </div>
-                <ReportViewer markdown={report.markdown_content} evidences={evidences} />
-              </div>
-            )}
           </div>
         </section>
         <aside className="grid gap-5">
-          <EvidenceStore evidences={evidences} />
           <SchemaSide title="结构化知识" items={knowledge.slice(0, 6).map((k) => ({ title: k.knowledge_type, sub: k.competitor || "global" }))} />
         </aside>
+      </div>
+    </div>
+  );
+}
+
+function EvidencePage({ evidences }: { evidences: Evidence[] }) {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  function toggleExpand(id: string) { setExpanded((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; }); }
+  return (
+    <div className="min-h-[calc(100vh-4rem)] bg-[radial-gradient(#d8deeb_1px,transparent_1px)] [background-size:18px_18px] px-7 py-6">
+      <div className="mb-6">
+        <h2 className="text-2xl font-black">Evidence Store</h2>
+        <p className="mt-1 text-sm text-slate-500">共 {evidences.length} 条证据记录</p>
+      </div>
+      <div className="border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="grid max-h-[65vh] gap-3 overflow-y-auto pr-1">
+          {evidences.length ? evidences.map((evidence) => {
+            const isExpanded = expanded.has(evidence.source_id);
+            return (
+            <div id={evidenceDomId(evidence.source_id)} key={evidence.source_id} className="scroll-mt-6 border border-slate-200 p-3 transition">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-mono text-xs font-bold text-blue-700">[{evidence.source_id}]</p>
+                <span className="rounded bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-500">{evidence.credibility}</span>
+              </div>
+              <p className="mt-2 text-sm font-bold text-slate-700">{evidence.title || evidence.dimension}</p>
+              <p className="mt-1 text-xs text-slate-500">{evidence.competitor} · {evidence.source_type} · {evidence.dimension}</p>
+              <p className={`mt-2 break-words ${isExpanded ? "" : "line-clamp-4"} text-xs leading-5 text-slate-600`}>{evidence.content_snippet || "(empty)"}</p>
+              {evidence.content_snippet && evidence.content_snippet.length > 300 && (
+                <button onClick={() => toggleExpand(evidence.source_id)} className="mt-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800">
+                  {isExpanded ? "收起" : "展开全部"}
+                </button>
+              )}
+            </div>
+            );
+          }) : <p className="text-sm text-slate-500">暂无数据。</p>}
+        </div>
       </div>
     </div>
   );
@@ -1055,95 +1137,74 @@ function ReportPage({
   );
 }
 
-function LogsView({
-  traces,
-  qa,
-  metrics,
-  toolCalls,
-  agentMessages,
-}: {
-  traces: Trace[];
-  qa: QA;
-  metrics: Metrics | null;
-  toolCalls: ToolCall[];
-  agentMessages: AgentMessage[];
-}) {
+function LogsView({ traces, qa, metrics }: { traces: Trace[]; qa: QA; metrics: Metrics | null }) {
+  function typeStyle(type: string): { border: string; headerBg: string; badge: string } {
+    switch (type) {
+      case "handoff": return { border: "border-l-emerald-400", headerBg: "bg-emerald-50/60", badge: "bg-emerald-600" };
+      case "action": return { border: "border-l-amber-400", headerBg: "bg-amber-50/60", badge: "bg-amber-600" };
+      case "tool_call": return { border: "border-l-violet-400", headerBg: "bg-violet-50/60", badge: "bg-violet-600" };
+      case "thought": return { border: "border-l-slate-300", headerBg: "bg-slate-50/60", badge: "bg-slate-500" };
+      default: return { border: "border-l-blue-400", headerBg: "bg-blue-50/60", badge: "bg-blue-600" };
+    }
+  }
+
+  function toAgent(o: Record<string, unknown>): string {
+    const route = o.route as string | undefined;
+    const action = o.action as Record<string, unknown> | undefined;
+    if (route) return route;
+    if (action?.target) return String(action.target);
+    const content = o.content as string | undefined;
+    if (content) {
+      const match = content.match(/->\s*(\S+?)[：:→\s]/);
+      if (match) return match[1];
+    }
+    return "";
+  }
+
+  function toolCallSummary(o: Record<string, unknown>): string {
+    const tt = o.tool_trace as Record<string, unknown> | undefined;
+    if (!tt) return "";
+    const name = String(tt.tool_name || tt.tool || "llm_call");
+    const ms = Math.round(Number(tt.latency_ms || 0));
+    const tokens = tt.token_input ? `${tt.token_input}→${tt.token_output} tok` : "";
+    const status = String(tt.status || "success");
+    return `${name} · ${ms}ms${tokens ? ` · ${tokens}` : ""} · ${status}`;
+  }
+
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col px-7 py-4">
-      <div className="min-h-0 flex-1 grid grid-cols-2 grid-rows-2 gap-4">
-        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
-          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">Tool Calls</h3>
-          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
-            <div className="grid gap-2">
-              {toolCalls.length ? toolCalls.slice(-6).reverse().map((call, index) => (
-                <div key={`${call.created_at}-${index}`} className="border border-slate-100 bg-slate-50 p-3 text-sm">
-                  <div className="flex items-center justify-between">
-                    <strong>{call.tool_name}</strong>
-                    <span className={call.status === "success" ? "text-emerald-700" : "text-red-600"}>{call.status}</span>
-                  </div>
-                  <p className="mt-1 text-xs text-slate-500">{call.agent_name} · {Math.round(call.latency_ms)}ms</p>
-                </div>
-              )) : <p className="text-sm text-slate-500">暂无工具调用。</p>}
-            </div>
-          </div>
-        </div>
+      <div className="min-h-0 flex-1 grid grid-cols-1 gap-4">
         <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
           <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">Agent Messages</h3>
           <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
             <div className="grid gap-2">
-              {agentMessages.length ? agentMessages.slice(-6).reverse().map((message, index) => (
-                <div key={`${message.created_at}-${index}`} className="border border-slate-100 bg-slate-50 p-3 text-sm">
-                  <div className="flex items-center justify-between">
-                    <strong>{message.from_agent} → {message.to_agent || "state"}</strong>
-                    <span className="text-blue-700">{message.message_type}</span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-xs text-slate-500">{String(message.payload?.content ?? message.payload?.action?.reason ?? "")}</p>
-                  {message.payload?.action && (
-                    <pre className="mt-2 max-h-24 overflow-auto whitespace-pre-wrap bg-white p-2 text-[11px] leading-4 text-slate-500">
-                      {JSON.stringify(message.payload.action, null, 2)}
-                    </pre>
-                  )}
-                </div>
-              )) : <p className="text-sm text-slate-500">暂无 Agent 通讯。</p>}
-            </div>
-          </div>
-        </div>
-        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
-          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">QA 版本对比</h3>
-          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
-            <div className="grid gap-2">
-              {metrics?.qa_versions?.length ? metrics.qa_versions.map((item) => (
-                <div key={item.version} className="border border-slate-100 bg-slate-50 p-3 text-xs leading-5">
-                  <div className="flex items-center justify-between">
-                    <strong>v{item.version} · {item.score}分</strong>
-                    <span className={item.passed ? "text-emerald-700" : "text-red-600"}>{item.passed ? "通过" : `打回 ${item.next_node || "-"}`}</span>
-                  </div>
-                  <p className="mt-1 text-slate-500">问题 {item.issue_count} 个 · {item.comparison?.improvement_summary || "暂无对比"}</p>
-                </div>
-              )) : <p className="text-sm text-slate-500">暂无 QA 版本。</p>}
-            </div>
-          </div>
-        </div>
-        <div className="flex min-h-0 flex-col border border-slate-200 bg-white shadow-sm">
-          <h3 className="flex-none border-b border-slate-100 bg-slate-50 px-4 py-3 font-bold">orchestrator 调度</h3>
-          <div className="min-h-0 flex-1 overflow-auto p-4 pt-3">
-            <div className="grid gap-2">
-              {traces.length ? traces.map((trace, index) => (
-                <article key={`${trace.created_at}-${index}`} className={`border ${index === traces.length - 1 ? "border-blue-500" : "border-slate-200"}`}>
-                  <header className="flex items-center justify-between border-b border-slate-100 bg-blue-50/60 px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs text-slate-500">{formatTraceTime(trace.created_at)}</span>
-                      <span className="rounded bg-blue-700 px-1.5 py-0.5 text-[11px] font-bold text-white">{trace.agent_name}</span>
+              {traces.length ? [...traces].reverse().map((trace, index) => {
+                const o = trace.output_json || {};
+                const type = (o.type as string) || "";
+                const ts = typeStyle(type);
+                const targetAgent = toAgent(o);
+                return (
+                <article key={`${trace.created_at}-${index}`} className={`border border-l-4 ${ts.border} border-slate-200`}>
+                  <header className={`flex items-center justify-between border-b border-slate-100 ${ts.headerBg} px-3 py-2`}>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-xs text-slate-500 shrink-0">{formatTraceTime(trace.created_at)}</span>
+                      <span className={`rounded px-1.5 py-0.5 text-[11px] font-bold text-white shrink-0 ${ts.badge}`}>{trace.agent_name}</span>
+                      {targetAgent && <><span className="text-[11px] text-slate-400 shrink-0">→</span><span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold text-white shrink-0 ${ts.badge}`}>{targetAgent}</span></>}
+                      <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold text-white shrink-0 ${ts.badge}`}>{type || "?"}</span>
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-500">trc-{index + 1}</span>
+                    <span className="text-[11px] font-semibold text-slate-500 shrink-0">trc-{traces.length - index}</span>
                   </header>
                   <div className="max-h-48 overflow-auto">
                     <div className="p-3">
-                      <pre className="whitespace-pre-wrap text-sm leading-5 text-slate-700">{JSON.stringify(trace.output_json, null, 2)}</pre>
+                      {type === "tool_call" && o.tool_trace && (
+                        <p className="mb-2 text-xs font-medium text-violet-700">{toolCallSummary(o)}</p>
+                      )}
+                      <pre className="whitespace-pre-wrap text-sm leading-5 text-slate-700">{JSON.stringify(o, null, 2)}</pre>
                     </div>
                   </div>
                 </article>
-              )) : <p className="text-sm text-slate-500">暂无调度记录。</p>}
+                );
+              }) : <p className="text-sm text-slate-500">暂无调度记录。</p>}
             </div>
           </div>
         </div>
@@ -1207,31 +1268,185 @@ function NewAnalysisModal(props: {
 }
 
 function FlowCanvas({ traces }: { traces: Trace[] }) {
-  return (
-    <div className="relative h-[310px]">
-      {workflow.slice(0, 8).map(([agent, title, sub], index) => {
-        const done = traces.some((trace) => trace.agent_name === agent);
-        const x = (index % 4) * 235;
-        const y = Math.floor(index / 4) * 145;
-        return (
-          <div
-            key={agent}
-            className={`absolute h-[92px] w-[210px] border-l-4 bg-white p-4 shadow-sm ${done ? "border-blue-700" : "border-slate-300 opacity-70"}`}
-            style={{ left: x, top: y }}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-blue-700">{title}</span>
-              <span className="rounded bg-slate-100 px-2 py-1 text-[10px] font-bold text-slate-500">ID: {String(index + 1).padStart(2, "0")}</span>
+  const pipeline = useMemo(() => {
+    type NodeState = { status: "pending" | "running" | "done" | "failed"; score?: number; retries: number; qaHistory: number[] };
+
+    const stages: Array<{ id: string; label: string; phase: "design" | "analysis" }> = [
+      { id: "planner", label: "调研规划", phase: "design" },
+      { id: "survey", label: "问卷生成", phase: "design" },
+      { id: "interview", label: "访谈生成", phase: "design" },
+      { id: "web_discovery", label: "网络资料收集", phase: "design" },
+      { id: "evidence", label: "证据归一化", phase: "analysis" },
+      { id: "clue", label: "线索抽取", phase: "analysis" },
+      { id: "dimension", label: "维度聚合", phase: "analysis" },
+      { id: "knowledge", label: "知识结构化", phase: "analysis" },
+      { id: "claim", label: "结论生成", phase: "analysis" },
+      { id: "verify", label: "结论验证", phase: "analysis" },
+      { id: "report", label: "报告生成", phase: "analysis" },
+    ];
+
+    const stageFieldToId: Record<string, string> = {
+      planner: "planner",
+      survey_generation: "survey",
+      interview_generation: "interview",
+      web_discovery: "web_discovery",
+      evidence_normalization: "evidence",
+      clue_snapshot: "clue",
+      dimension_reduce: "dimension",
+      knowledge_structuring: "knowledge",
+      claim_generation: "claim",
+      claim_verification: "verify",
+      report_generation: "report",
+    };
+
+    const state: Record<string, NodeState> = {};
+    for (const s of stages) state[s.id] = { status: "pending", retries: 0, qaHistory: [] };
+
+    const filtered = traces.filter((t) => {
+      const type = t.output_json?.type;
+      return type && !["thought", "tool_call"].includes(type) && t.agent_name !== "orchestrator";
+    });
+
+    let runningIdx = -1;
+
+    for (const trace of filtered) {
+      const agent = trace.agent_name;
+      const o = trace.output_json!;
+      const content = o.content || "";
+
+      if (agent === "qa" && o.type === "output") {
+        let stageId: string | undefined;
+
+        if (o.stage && stageFieldToId[o.stage]) {
+          stageId = stageFieldToId[o.stage];
+        } else {
+          for (const [field, id] of Object.entries(stageFieldToId)) {
+            if (content.includes(field)) { stageId = id; break; }
+          }
+        }
+        if (!stageId && runningIdx >= 0) stageId = stages[runningIdx].id;
+        if (!stageId) continue;
+
+        const score = content.match(/得分\s*(\d+)/);
+        if (score) {
+          state[stageId].score = parseInt(score[1]);
+          state[stageId].qaHistory.push(parseInt(score[1]));
+        }
+
+        if (content.includes("跳过")) {
+          state[stageId].status = "done";
+        } else if (content.includes("通过")) {
+          if (state[stageId].status === "failed") state[stageId].status = "running";
+        } else {
+          state[stageId].status = "failed";
+          state[stageId].retries++;
+        }
+        continue;
+      }
+
+      let stageId: string | undefined;
+      if (o.stage && stageFieldToId[o.stage]) {
+        stageId = stageFieldToId[o.stage];
+      } else if (agent === "planner") {
+        stageId = "planner";
+      } else if (agent === "writer") {
+        stageId = "report";
+      }
+      if (!stageId) continue;
+
+      const idx = stages.findIndex((s) => s.id === stageId);
+      if (idx < 0) continue;
+
+      for (let i = 0; i < idx; i++) {
+        const sid = stages[i].id;
+        if (state[sid].status !== "done") state[sid].status = "done";
+      }
+      state[stageId].status = "running";
+      runningIdx = idx;
+    }
+
+    const hasFinish = (() => {
+      const lastRunningCreatedAt = filtered.length > 0 ? filtered[filtered.length - 1].created_at : null;
+      if (!lastRunningCreatedAt) return false;
+      return traces.some((t) => {
+        const type = t.output_json?.type;
+        const content = t.output_json?.content || "";
+        return (type === "finish" || (t.agent_name === "orchestrator" && type === "action" && content.includes("终态")))
+          && (t.created_at || "") >= lastRunningCreatedAt;
+      });
+    })();
+    if (hasFinish && runningIdx >= 0) state[stages[runningIdx].id].status = "done";
+
+    return { stages, state };
+  }, [traces]);
+
+  function nodeStyle(n: { status: string }) {
+    if (n.status === "done") return "bg-emerald-50 border-emerald-400 text-emerald-800";
+    if (n.status === "running") return "bg-amber-50 border-amber-400 text-amber-800 ring-2 ring-amber-200/70 animate-pulse";
+    if (n.status === "failed") return "bg-red-50 border-red-400 text-red-800";
+    return "bg-slate-50 border-slate-200 text-slate-400";
+  }
+
+  function renderPhase(phase: "design" | "analysis") {
+    const items = pipeline.stages.filter((s) => s.phase === phase);
+    return (
+      <div className="flex items-center gap-0">
+        {items.map((s, i) => {
+          const n = pipeline.state[s.id];
+          return (
+            <div key={s.id} className="flex items-center">
+              <div className={`flex flex-col items-center justify-center rounded-sm border px-4 py-3 text-center text-sm font-semibold min-w-[106px] shadow-sm transition ${nodeStyle(n)}`}>
+                <span>{s.label}</span>
+                <div className="mt-1 flex items-center gap-1.5 min-h-[18px]">
+                  {n.status === "pending" && <span className="text-[10px] text-slate-300">——</span>}
+                  {n.status === "running" && <Loader2 className="animate-spin" size={14} />}
+                  {n.status === "done" && n.score === undefined && <span className="text-[11px] font-bold text-emerald-600">✓ 完成</span>}
+                  {n.score !== undefined && (
+                    <span className={`text-[11px] font-bold ${n.score >= 70 ? "text-emerald-700" : "text-red-600"}`}>
+                      {n.score}分
+                    </span>
+                  )}
+                </div>
+                {n.retries > 0 && (
+                  <span className="mt-0.5 text-[10px] font-bold text-amber-600">⟳ ×{n.retries}</span>
+                )}
+                {n.qaHistory.length > 1 && (
+                  <div className="mt-1 flex gap-0.5">
+                    {n.qaHistory.map((v, j) => (
+                      <span key={`${s.id}-qa-${j}`} className={`inline-block h-1.5 w-3 rounded-sm ${v >= 70 ? "bg-emerald-300" : "bg-red-300"}`} />
+                    ))}
+                  </div>
+                )}
+              </div>
+              {i < items.length - 1 && <Arrow />}
             </div>
-            <p className="mt-2 text-sm font-bold text-slate-800">{sub}</p>
-            <p className={`mt-2 flex items-center gap-2 text-xs font-semibold ${done ? "text-emerald-700" : "text-blue-700"}`}>
-              <CircleDot size={10} />
-              {done ? "Completed" : "Pending"}
-            </p>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6 py-2">
+      <div>
+        <div className="mb-3 text-[11px] font-bold uppercase tracking-widest text-slate-400">Design Phase</div>
+        {renderPhase("design")}
+      </div>
+      <div>
+        <div className="mb-3 text-[11px] font-bold uppercase tracking-widest text-slate-400">Analysis Phase</div>
+        <div className="overflow-x-auto pb-2">
+          <div className="min-w-fit">{renderPhase("analysis")}</div>
+        </div>
+      </div>
     </div>
+  );
+}
+
+function Arrow() {
+  return (
+    <svg className="mx-0.5 h-5 w-6 flex-shrink-0 text-slate-300" viewBox="0 0 24 20" fill="none">
+      <path d="M2 10h17m-5-5 5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   );
 }
 
@@ -1408,11 +1623,21 @@ function ReportViewer({ markdown, evidences, compact = false }: { markdown: stri
 }
 
 function EvidenceStore({ evidences }: { evidences: Evidence[] }) {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  function toggleExpand(id: string) {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
   return (
     <div className="border border-slate-200 bg-white p-4 shadow-sm">
       <h3 className="mb-4 font-bold">Evidence Store</h3>
-      <div className="grid max-h-[460px] gap-3 overflow-auto pr-1">
-        {evidences.length ? evidences.map((evidence) => (
+      <div className="grid max-h-[460px] gap-3 overflow-y-auto pr-1">
+        {evidences.length ? evidences.map((evidence) => {
+          const isExpanded = expanded.has(evidence.source_id);
+          return (
           <div id={evidenceDomId(evidence.source_id)} key={evidence.source_id} className="scroll-mt-6 border border-slate-200 p-3 transition">
             <div className="flex items-center justify-between gap-2">
               <p className="font-mono text-xs font-bold text-blue-700">[{evidence.source_id}]</p>
@@ -1420,9 +1645,20 @@ function EvidenceStore({ evidences }: { evidences: Evidence[] }) {
             </div>
             <p className="mt-2 text-sm font-bold text-slate-700">{evidence.title || evidence.dimension}</p>
             <p className="mt-1 text-xs text-slate-500">{evidence.competitor} · {evidence.source_type} · {evidence.dimension}</p>
-            <p className="mt-2 line-clamp-4 text-xs leading-5 text-slate-600">{evidence.content_snippet}</p>
+            <p className={`mt-2 break-words ${isExpanded ? "" : "line-clamp-4"} text-xs leading-5 text-slate-600`}>
+              {evidence.content_snippet || "(empty)"}
+            </p>
+            {evidence.content_snippet && evidence.content_snippet.length > 300 && (
+              <button
+                onClick={() => toggleExpand(evidence.source_id)}
+                className="mt-1 text-[11px] font-semibold text-blue-600 hover:text-blue-800"
+              >
+                {isExpanded ? "收起" : "展开全部"}
+              </button>
+            )}
           </div>
-        )) : <p className="text-sm text-slate-500">暂无数据。</p>}
+          );
+        }) : <p className="text-sm text-slate-500">暂无数据。</p>}
       </div>
     </div>
   );

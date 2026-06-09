@@ -7,7 +7,6 @@ from typing import Optional
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 from loguru import logger
-
 from app.config import settings
 
 
@@ -113,27 +112,25 @@ class LLMService:
         self,
         system_prompt: str,
         user_prompt: str,
-        fallback: dict,
+        fallback: dict | None = None,
         temperature: float = 0.2,
         max_tokens: int = 4096,
         max_retries: int = 1,
     ) -> tuple[dict, dict]:
-        """Call the model and parse JSON, returning fallback when unavailable.
-
-        The second return value is trace metadata that agent nodes can persist
-        through their event stream.
-        """
+        """Call the model and parse JSON. When fallback is None, exceptions propagate."""
         if not self.available:
-            return fallback, {
-                "used_llm": False,
-                "token_input": 0,
-                "token_output": 0,
-                "latency_ms": 0,
-                "error": "LLM not configured; fallback used",
-                "system_prompt": system_prompt,
-                "user_prompt": user_prompt,
-                "raw_output": json.dumps(fallback, ensure_ascii=False),
-            }
+            if fallback is not None:
+                return fallback, {
+                    "used_llm": False,
+                    "token_input": 0,
+                    "token_output": 0,
+                    "latency_ms": 0,
+                    "error": "LLM not configured",
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                    "raw_output": json.dumps(fallback, ensure_ascii=False),
+                }
+            raise RuntimeError("LLM not available and no fallback provided")
         attempts = []
         retry_prompt = user_prompt
         for attempt in range(max_retries + 1):
@@ -170,7 +167,9 @@ class LLMService:
                     + "\n\n上一次调用失败。请只输出合法 JSON，不要 Markdown，不要解释，不要多余文本。"
                 )
         error = attempts[-1]["error"] if attempts else "unknown"
-        logger.warning(f"json_chat failed after {len(attempts)} attempts, fallback used: {error}")
+        if fallback is None:
+            raise RuntimeError(f"json_chat failed after {len(attempts)} attempts: {error}")
+        logger.warning(f"json_chat failed after {len(attempts)} attempts, using fallback: {error}")
         return fallback, {
             "used_llm": False,
             "token_input": 0,

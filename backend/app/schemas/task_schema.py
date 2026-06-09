@@ -16,6 +16,8 @@ class TaskStatus(str, Enum):
     completed = "completed"
     failed = "failed"
     warning = "warning"
+    pending_review = "pending_review"
+    rejected = "rejected"
 
 
 class InputMode(str, Enum):

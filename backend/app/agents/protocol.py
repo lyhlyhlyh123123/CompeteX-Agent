@@ -12,7 +12,7 @@ AGENT_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "planner": {
         "input_schema": "Task metadata + analysis_mode + target_product + competitors",
-        "output_schema": "collection_plan.research_plan + analysis_dimensions + qa_policy + workflow_plan",
+        "output_schema": "collection_plan.research_plan + analysis_dimensions + workflow_plan",
     },
     "information_collection": {
         "input_schema": "ResearchPlan + qa feedback + uploaded_files + online_survey_responses + ai_interview_sessions",

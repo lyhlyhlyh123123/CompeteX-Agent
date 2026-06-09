@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.agents.schema_guard import validate_knowledge_base
 from app.agents.state import AgentState
+from app.agents.task_schema import dimensions, get_task_schema
 from app.services.llm_service import LLMService
 
 
@@ -23,166 +24,108 @@ def _fallback_knowledge(state: AgentState) -> dict:
     for evidence in evidences:
         evidence_by_product[evidence.get("competitor") or state["target_product"]].append(evidence)
 
-    def ids_for(product: str, dimension: str = "") -> list[str]:
-        ids = [
-            evidence.get("source_id")
-            for evidence in evidence_by_product.get(product, [])
-            if evidence.get("source_id") and (not dimension or evidence.get("dimension") == dimension)
-        ]
-        if not ids and summaries.get(dimension):
-            ids = summaries[dimension].get("evidence_ids", [])
-        return ids[:3]
+    def ids_for(product: str) -> list[str]:
+        ids = [ev.get("source_id") for ev in evidence_by_product.get(product, []) if ev.get("source_id")]
+        return ids[:5]
+
+    dimension_knowledge = []
+    for dim in dimensions(state):
+        summary = summaries.get(dim["name"], {})
+        dimension_knowledge.append({
+            "dimension": dim["name"],
+            "label": dim["label"],
+            "description": dim.get("description", ""),
+            "summary": summary.get("summary", ""),
+            "competitor_insights": [
+                {
+                    "competitor": product,
+                    "insight": summary.get("summary", "当前证据不足，暂无法形成明确判断。"),
+                    "evidence_ids": ids_for(product) or summary.get("evidence_ids", [])[:3],
+                }
+                for product in products
+            ],
+            "structured_items": [
+                {
+                    "slot": slot,
+                    "value": "unknown",
+                    "evidence_ids": summary.get("evidence_ids", [])[:3],
+                }
+                for slot in dim.get("extraction_slots", [])
+            ],
+            "evidence_ids": summary.get("evidence_ids", []),
+            "limitations": summary.get("limitations", ""),
+        })
 
     return {
         "adaptive_schema": {
-            "schema_name": f"{state['industry']} competitive_research_schema",
-            "rationale": "基于 Clue Snapshot 和维度摘要动态填充的竞品知识 Schema。",
-            "fields": [
-                {"name": "clue_coverage", "type": "object", "description": "各维度线索覆盖情况"},
-                {"name": "evidence_limitations", "type": "list", "description": "证据不足或样本偏差说明"},
-            ],
+            "schema_name": get_task_schema(state).get("schema_name", "dynamic_competitive_research_schema"),
+            "rationale": "基于 Planner task_schema、Clue Snapshot 和 Dimension Summary 填充的任务级知识结构。",
+            "fields": dimensions(state),
             "evidence_ids": [ev.get("source_id") for ev in evidences[:5] if ev.get("source_id")],
         },
         "competitor_profiles": [
             {
                 "competitor": product,
-                "company": "unknown",
-                "positioning": summaries.get("positioning_matrix", summaries.get("market_opportunity", {})).get("summary", "unknown"),
-                "core_value_proposition": summaries.get("offering_structure", {}).get("summary", "unknown"),
-                "main_scenarios": summaries.get("user_voices", {}).get("key_findings", [])[:3],
-                "target_market": state["industry"],
+                "positioning": "unknown",
+                "core_value_proposition": "unknown",
+                "target_market": state.get("industry", ""),
                 "evidence_ids": ids_for(product) or [ev.get("source_id") for ev in evidences[:2] if ev.get("source_id")],
             }
             for product in products
         ],
-        "offering_structures": [
-            {
-                "competitor": product,
-                "offering_structure": [
-                    {
-                        "category": "核心能力",
-                        "items": [
-                            {
-                                "name": "从线索快照抽取的产品/服务能力",
-                                "description": summaries.get("offering_structure", {}).get("summary", "unknown"),
-                                "attributes": {"source": "dimension_reduce"},
-                                "evidence_ids": ids_for(product, "offering_structure") or summaries.get("offering_structure", {}).get("evidence_ids", [])[:2],
-                            }
-                        ],
-                    }
-                ],
-            }
-            for product in products
-        ],
-        "pricing_models": [
-            {
-                "competitor": product,
-                "pricing_model": [
-                    {
-                        "plan_or_product": "待验证套餐",
-                        "price": "unknown",
-                        "currency": "",
-                        "billing_or_unit": "",
-                        "target_user": "unknown",
-                        "included_value": summaries.get("pricing", {}).get("key_findings", [])[:3],
-                        "limitations": [summaries.get("pricing", {}).get("limitations", "缺少足够定价证据。")],
-                        "evidence_ids": ids_for(product, "pricing") or summaries.get("pricing", {}).get("evidence_ids", [])[:2],
-                        "access_time": _ts(),
-                    }
-                ],
-            }
-            for product in products
-        ],
-        "target_users": [
-            {
-                "competitor": product,
-                "target_users": [
-                    {
-                        "persona_name": "待验证目标用户",
-                        "demographic_or_role": "unknown",
-                        "needs": summaries.get("target_users", summaries.get("user_voices", {})).get("key_findings", [])[:5],
-                        "pain_points": summaries.get("user_voices", {}).get("key_findings", [])[:5],
-                        "usage_scenarios": summaries.get("offering_structure", {}).get("key_findings", [])[:3],
-                        "decision_factors": summaries.get("pricing", {}).get("key_findings", [])[:3],
-                        "evidence_ids": ids_for(product, "target_users") or summaries.get("target_users", {}).get("evidence_ids", [])[:2],
-                    }
-                ],
-            }
-            for product in products
-        ],
-        "user_voices": [
-            {
-                "competitor": product,
-                "user_voices": [
-                    {
-                        "voice_id": f"voice_{index:03d}",
-                        "sentiment": "neutral",
-                        "topic": "用户反馈",
-                        "summary": summaries.get("user_voices", {}).get("summary", "unknown"),
-                        "frequency": "medium",
-                        "source_type": "clue_snapshot",
-                        "evidence_ids": ids_for(product, "user_voices") or summaries.get("user_voices", {}).get("evidence_ids", [])[:2],
-                    }
-                ],
-            }
-            for index, product in enumerate(products, start=1)
-        ],
+        "dimension_knowledge": dimension_knowledge,
     }
 
 
 async def run(state: AgentState) -> AgentState:
+    schema = get_task_schema(state)
     summaries = state.get("dimension_summaries", {})
     fallback = _fallback_knowledge(state)
-    system_prompt = """你是 CompeteX-Agent 的 Analysis Integration Agent，当前执行 Slot Filling。
-你的任务是把 dimension_summaries 填充为统一竞品知识 Schema，不写 Claim，不写报告。
-只能输出 JSON，字段固定：
+    system_prompt = """你是 CompeteX-Agent 的 Analysis Integration Agent，当前执行 knowledge_structuring。
+你的任务是把 dimension_summaries 填充为统一的动态知识结构，不写 Claim，不写报告。
+
+只能输出 JSON：
 {
-  "adaptive_schema": {"schema_name": "", "rationale": "", "fields": [{"name": "", "type": "", "description": ""}], "evidence_ids": []},
-  "competitor_profiles": [{"competitor": "", "company": "unknown", "positioning": "", "core_value_proposition": "", "main_scenarios": [], "target_market": "", "evidence_ids": []}],
-  "offering_structures": [{"competitor": "", "offering_structure": [{"category": "", "items": [{"name": "", "description": "", "attributes": {}, "evidence_ids": []}]}]}],
-  "pricing_models": [{"competitor": "", "pricing_model": [{"plan_or_product": "", "price": "unknown", "currency": "", "billing_or_unit": "", "target_user": "", "included_value": [], "limitations": [], "evidence_ids": [], "access_time": ""}]}],
-  "target_users": [{"competitor": "", "target_users": [{"persona_name": "", "demographic_or_role": "", "needs": [], "pain_points": [], "usage_scenarios": [], "decision_factors": [], "evidence_ids": []}]}],
-  "user_voices": [{"competitor": "", "user_voices": [{"voice_id": "", "sentiment": "positive/negative/neutral", "topic": "", "summary": "", "frequency": "high/medium/low", "source_type": "clue_snapshot", "evidence_ids": []}]}]
+  "adaptive_schema": {"schema_name": "", "rationale": "", "fields": [], "evidence_ids": []},
+  "competitor_profiles": [{"competitor": "", "positioning": "", "core_value_proposition": "", "target_market": "", "evidence_ids": []}],
+  "dimension_knowledge": [
+    {
+      "dimension": "",
+      "label": "",
+      "description": "",
+      "summary": "",
+      "competitor_insights": [{"competitor": "", "insight": "", "evidence_ids": []}],
+      "structured_items": [{"slot": "", "value": "", "evidence_ids": []}],
+      "evidence_ids": [],
+      "limitations": ""
+    }
+  ]
 }
+
 规则：
-1. 每个知识条目必须绑定 evidence_ids。
-2. 不确定的信息写 unknown，不能编造。
-3. 使用 offering_structure，不使用 feature_tree。"""
+1. 不再输出固定 offering_structures/pricing_models/target_users/user_voices。
+2. dimension_knowledge 必须按 task_schema.dimensions 组织。
+3. 每个知识条目必须绑定 evidence_ids；不确定写 unknown，不得编造。
+4. competitor_insights 必须从对应维度的 key_findings 中提取有实际内容的 insight，不得复制 summary 中的统计数字（如"共聚合 N 条线索"）作为 insight。
+5. 如果某个竞品在一个维度下没有有效数据（key_findings 中未提及该竞品），则该竞品在该维度的 competitor_insight 可以不填或写"当前数据不足"。
+6. structured_items 的 value 如果无法从已有数据中计算出来，保留 unknown，不得编造。
+7. competitor_profiles 的 positioning/core_value_proposition 如果找不到具体描述，写 unknown；evidence_ids 写 unknown 或留空。"""
     user_prompt = f"""任务：{state['target_product']} vs {', '.join(state['competitors'])}
 行业：{state['industry']}
 分析模式：{state['analysis_mode']}
-维度摘要：
-{summaries}"""
+task_schema：{schema}
+维度摘要：{summaries}"""
     knowledge_base, trace = await llm.json_chat(system_prompt, user_prompt, fallback=fallback, max_tokens=8192)
     evidence_ids = {ev.get("source_id") for ev in state.get("evidences", []) if ev.get("source_id")}
     knowledge_base, schema_issues = validate_knowledge_base(knowledge_base, evidence_ids)
-    events = [
-        {
-            "agent": "analysis_integration",
-            "type": "thought",
-            "content": f"Slot Filling 开始：基于 {len(summaries)} 个维度摘要填充功能结构、定价模型和用户画像。",
-            "timestamp": _ts(),
-        },
-        {
-            "agent": "analysis_integration",
-            "type": "output",
-            "content": f"已生成结构化知识库。LLM={'启用' if trace.get('used_llm') else '降级'}",
-            "timestamp": _ts(),
-            "tool_trace": trace,
-        },
-        {
-            "agent": "analysis_integration",
-            "type": "handoff",
-            "content": "knowledge_structuring 阶段完成，交给统一 QA Agent 检查结构化知识。",
-            "timestamp": _ts(),
-        },
-    ]
-    if schema_issues:
-        events.insert(2, {
-            "agent": "analysis_integration",
-            "type": "schema_validation",
-            "content": f"Schema Guard 修复知识库字段 {len(schema_issues)} 处。",
-            "timestamp": _ts(),
-            "issues": schema_issues,
-        })
-    return {"knowledge_base": knowledge_base, "schema_issues": schema_issues, "events": events, "current_agent": "analysis_integration"}
+    return {
+        "knowledge_base": knowledge_base,
+        "schema_issues": schema_issues,
+        "events": [
+            {"agent": "analysis_integration", "type": "thought", "content": f"Slot Filling：基于 {len(summaries)} 个维度摘要生成 dimension_knowledge。", "timestamp": _ts()},
+            {"agent": "analysis_integration", "type": "output", "content": f"已生成动态结构化知识库。LLM={'启用' if trace.get('used_llm') else '降级'}", "timestamp": _ts(), "tool_trace": trace},
+            {"agent": "analysis_integration", "type": "handoff", "content": "knowledge_structuring 阶段完成，交给统一 QA Agent 检查结构化知识。", "timestamp": _ts()},
+        ],
+        "current_agent": "analysis_integration",
+    }
+

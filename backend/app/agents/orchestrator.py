@@ -92,7 +92,7 @@ async def run_analysis(state: AgentState) -> AgentState:
             "evidence_count": len(state.get("evidences", [])),
             "tools": ["chunk_processor.split_evidence", "context.select_clues", "llm.json_chat", "schema_guard.validate"],
         },
-        "用户确认开始分析，Main Agent 初始化分析状态机并调用 Evidence 标准化阶段。",
+        "用户确认开始分析，Main Agent 初始化分析状态机并调用 evidence_normalization 阶段。",
     )
     runtime = record_action(dispatch_state, action)
     return {
@@ -124,14 +124,14 @@ async def dispatch_after_qa(state: AgentState) -> AgentState:
     stage_def = get_stage(state.get("workflow_plan", {}), stage)
     edge_type = stage_def.get("edge_type", "conditional")
 
-    if stage in {"design_complete", "final_report"}:
+    if stage in {"design_complete", "final_report", "pending_review"}:
         runtime = record_condition_result(
             state,
             stage=stage,
             condition_name="terminal_stage",
             passed=True,
             edge_type="direct",
-            selected_target="final_report",
+            selected_target=stage,
             details={"qa_score": qa_result.get("score", 0)},
         )
         action = finish_action(
@@ -229,7 +229,7 @@ async def dispatch_after_qa(state: AgentState) -> AgentState:
             "current_agent": "orchestrator",
         }
 
-    if qa_result and not qa_result.get("passed", True):
+    if qa_result and not qa_result.get("passed", True) and not qa_result.get("forced_forward"):
         condition_runtime = record_condition_result(
             state,
             stage=stage,

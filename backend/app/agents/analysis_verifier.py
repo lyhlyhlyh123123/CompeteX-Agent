@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from app.agents.state import AgentState
+from app.agents.task_schema import get_task_schema
 from app.services.llm_service import LLMService
 from app.tools.context_tools import support_diagnostics
 
@@ -16,10 +17,11 @@ def _ts() -> str:
 
 async def run(state: AgentState) -> AgentState:
     evidence_by_id = {ev.get("source_id"): ev for ev in state.get("evidences", []) if ev.get("source_id")}
+    keyword_map = {dim["name"]: set(dim.get("keywords", [])) for dim in get_task_schema(state).get("dimensions", [])}
     fallback_results = []
     for claim in state.get("claims", []):
         evidences = [evidence_by_id[eid] for eid in claim.get("evidence_ids", []) if eid in evidence_by_id]
-        diagnostic = support_diagnostics(claim, evidences)
+        diagnostic = support_diagnostics(claim, evidences, keyword_map=keyword_map)
         fallback_results.append({
             "claim_id": claim.get("claim_id"),
             "verdict": "supported" if diagnostic["supported"] else "unsupported",
@@ -36,7 +38,7 @@ async def run(state: AgentState) -> AgentState:
             "reasoning": claim.get("reasoning"),
             "evidence_ids": claim.get("evidence_ids", []),
             "evidence_quotes": [
-                (evidence_by_id[eid].get("content_snippet") or evidence_by_id[eid].get("raw_text", ""))[:400]
+                (evidence_by_id[eid].get("raw_text") or evidence_by_id[eid].get("content_snippet", ""))
                 for eid in claim.get("evidence_ids", [])
                 if eid in evidence_by_id
             ],

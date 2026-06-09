@@ -26,6 +26,8 @@ class AgentState(TypedDict):
     dimension_summaries: dict
     knowledge_base: dict
     claims: list[dict]
+    swot: dict | None
+    comparison_matrix: dict | None
     verification_results: list[dict]
     report: str
     qa_result: dict

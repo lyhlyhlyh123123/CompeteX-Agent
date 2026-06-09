@@ -20,10 +20,11 @@ ANALYSIS_STAGES = {
 DESIGN_STAGES = {
     "survey_generation",
     "interview_generation",
+    "web_discovery",
 }
 
 
-TERMINAL_STAGES = {"design_complete", "final_report"}
+TERMINAL_STAGES = {"design_complete", "final_report", "pending_review"}
 
 
 def now_iso() -> str:
@@ -78,6 +79,17 @@ def build_design_workflow_plan(state: dict[str, Any], collection_plan: dict[str,
             output_refs=["interview_guide"],
             qa_target="interview",
             output_schema="InterviewGuide",
+            on_pass="web_discovery",
+            max_retries=state.get("max_iterations", 3),
+            edge_type="conditional",
+        ),
+        _stage(
+            stage="web_discovery",
+            owner_agent="information_collection",
+            input_refs=["collection_plan"],
+            output_refs=["evidences"],
+            qa_target="evidence",
+            output_schema="Evidence[]",
             on_pass="design_complete",
             max_retries=state.get("max_iterations", 3),
             edge_type="conditional",
@@ -91,7 +103,6 @@ def build_design_workflow_plan(state: dict[str, Any], collection_plan: dict[str,
         "planner_summary": {
             "analysis_dimensions": (collection_plan or {}).get("analysis_dimensions", []),
             "report_template": (collection_plan or {}).get("report_template", ""),
-            "qa_policy": (collection_plan or {}).get("qa_policy", ""),
         },
         "stages": stages,
         "terminal_stages": ["design_complete"],
@@ -137,7 +148,7 @@ def build_analysis_workflow_plan(state: dict[str, Any]) -> dict[str, Any]:
             input_refs=["dimension_summaries", "evidences"],
             output_refs=["knowledge_base"],
             qa_target="knowledge",
-            output_schema="KnowledgeBase",
+            output_schema="DynamicKnowledgeBase",
             on_pass="claim_generation",
             edge_type="direct",
         ),

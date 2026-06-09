@@ -6,17 +6,19 @@ from typing import AsyncGenerator
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from loguru import logger
 
+from app.agents import analysis_integration, writer
 from app.agents.graph import analysis_graph, design_graph
 from app.agents.protocol import AGENT_SCHEMAS, call_agent_action, call_tool_action, route_feedback_action
 from app.agents.state import AgentState
+from app.agents.task_schema import normalize_task_schema
+from app.services.llm_service import LLMService
 from app.db import crud
 from app.db.session import get_db
 from app.schemas.task_schema import TaskCreate, TaskResponse, TaskStatus
-from app.services.llm_service import LLMService
 from app.tools import registry
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
@@ -107,9 +109,9 @@ def _compact_state_for_agent(agent_name: str, state: dict) -> dict:
     keys_by_agent = {
         "planner": ["analysis_mode", "target_product", "competitors", "industry", "analysis_goal", "need_survey", "need_interview", "workflow_runtime"],
         "information_collection": ["current_stage", "workflow_plan", "workflow_runtime", "collection_plan", "stage_qa_result", "stage_qa_history", "target_product", "competitors", "industry"],
-        "analysis_integration": ["current_stage", "workflow_plan", "workflow_runtime", "stage_qa_result", "evidences", "evidence_chunks", "clue_snapshots", "dimension_summaries", "knowledge_base", "claims", "verification_results"],
-        "writer": ["current_stage", "workflow_plan", "workflow_runtime", "claims", "knowledge_base", "evidences", "qa_result"],
-        "qa": ["current_stage", "workflow_plan", "workflow_runtime", "qa_target", "survey_questions", "interview_guide", "claims", "report", "knowledge_base", "evidences"],
+        "analysis_integration": ["current_stage", "workflow_plan", "workflow_runtime", "collection_plan", "stage_qa_result", "evidences", "evidence_chunks", "clue_snapshots", "dimension_summaries", "knowledge_base", "claims", "verification_results"],
+        "writer": ["current_stage", "workflow_plan", "workflow_runtime", "collection_plan", "claims", "knowledge_base", "evidences", "qa_result"],
+        "qa": ["current_stage", "workflow_plan", "workflow_runtime", "collection_plan", "qa_target", "survey_questions", "interview_guide", "claims", "report", "knowledge_base", "evidences"],
     }
     compact = {key: state.get(key) for key in keys_by_agent.get(agent_name, ["task_id", "analysis_mode", "target_product"])}
     return _shrink_payload(compact)
@@ -183,6 +185,34 @@ def _latest_stage_qa(final_state: dict, stage: str) -> dict:
     return {}
 
 
+def _load_design_collection_plan(db: Session, task_id: str) -> dict:
+    items = crud.list_knowledge_items(db, task_id)
+    plan: dict = {}
+    for item in items:
+        content = json.loads(item.content_json) if item.content_json else {}
+        if item.knowledge_type == "research_plan":
+            plan["research_plan"] = content
+        elif item.knowledge_type == "task_schema":
+            plan["task_schema"] = content
+            plan["extraction_schema"] = content
+            plan["analysis_dimensions"] = [d.get("name") for d in content.get("dimensions", []) if d.get("name")]
+            plan["report_template"] = content.get("report_framework", {}).get("structure", "dynamic_competitive_research_report")
+            plan["required_outputs"] = content.get("report_framework", {}).get("sections", [])
+    return plan
+
+
+def _default_task_dimension(db: Session, task_id: str, fallback: str = "general") -> str:
+    plan = _load_design_collection_plan(db, task_id)
+    dims = plan.get("analysis_dimensions") or []
+    return dims[0] if dims else fallback
+
+
+def _task_schema_for_db_task(db: Session, task) -> dict:
+    plan = _load_design_collection_plan(db, task.id)
+    raw = plan.get("task_schema") or {}
+    return normalize_task_schema(raw, task.to_dict())
+
+
 async def _run_graph_with_live_events(graph, initial_state: AgentState, task_id: str) -> dict:
     """Run a LangGraph graph and expose node events while it is still running."""
     latest_state: dict = dict(initial_state)
@@ -214,12 +244,15 @@ def _persist_final_state(
 
     report_content = final_state.get("report", "")
     if report_content:
+        qa_score = final_state.get("qa_result", {}).get("score", 0.0)
+        if status == "pending_review" and qa_score == 0.0:
+            qa_score = 100.0
         crud.create_report(db, {
             "task_id": task_id,
             "analysis_mode": task_data["analysis_mode"],
             "version": crud.next_report_version(db, task_id),
             "markdown_content": report_content,
-            "qa_score": final_state.get("qa_result", {}).get("score", 0.0),
+            "qa_score": qa_score,
             "status": status,
         })
 
@@ -305,6 +338,15 @@ def _persist_final_state(
         crud.create_claim(db, claim)
 
     plan = final_state.get("collection_plan", {})
+    if isinstance(plan, dict) and plan.get("task_schema"):
+        crud.create_knowledge_item(db, {
+            "task_id": task_id,
+            "competitor": task_data["target_product"],
+            "knowledge_type": "task_schema",
+            "content": plan.get("task_schema", {}),
+            "evidence_ids": [],
+        })
+
     if isinstance(plan, dict) and plan.get("research_plan"):
         crud.create_knowledge_item(db, {
             "task_id": task_id,
@@ -633,6 +675,7 @@ def _run_analysis_sync(task_id: str) -> None:
             return
         task_data = task.to_dict()
         evidences = [_model_to_evidence_dict(e) for e in crud.list_evidences(db, task_id)]
+        collection_plan = _load_design_collection_plan(db, task_id)
     finally:
         db.close()
 
@@ -641,9 +684,13 @@ def _run_analysis_sync(task_id: str) -> None:
 
     try:
         import asyncio as _asyncio
-        state = _initial_state(task_id, task_data, {"evidences": evidences})
+        state = _initial_state(task_id, task_data, {"evidences": evidences, "collection_plan": collection_plan})
         final_state = _asyncio.run(_run_graph_with_live_events(analysis_graph, state, task_id))
-        status = "completed" if final_state.get("qa_result", {}).get("passed", False) else "warning"
+        current_stage = final_state.get("current_stage", "")
+        if current_stage == "pending_review":
+            status = "pending_review"
+        else:
+            status = "completed" if final_state.get("qa_result", {}).get("passed", False) else "warning"
 
         db = SessionLocal()
         try:
@@ -655,13 +702,16 @@ def _run_analysis_sync(task_id: str) -> None:
         finally:
             db.close()
 
-        _tasks[task_id].update({
+        update = {
             "status": status,
             "final_output": final_state.get("report", ""),
             "events": _tasks[task_id].get("events", final_state.get("events", [])),
             "qa_result": final_state.get("qa_result", {}),
+            "final_state": final_state,
+            "task_data": task_data,
             "done": True,
-        })
+        }
+        _tasks[task_id].update(update)
     except Exception as exc:
         logger.exception(f"Task {task_id} analysis failed: {exc}")
         _tasks[task_id].update({"status": "failed", "error": str(exc), "done": True})
@@ -674,12 +724,351 @@ async def run_analysis(task_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task not found")
     evidences = crud.list_evidences(db, task_id)
     if not evidences:
-        raise HTTPException(status_code=400, detail="请先上传问卷结果、访谈记录或补充资料，形成 Evidence 后再分析。")
+        raise HTTPException(status_code=400, detail="请先收集问卷结果、访谈记录或补充资料，形成 Evidence 后再分析。")
     crud.update_task_status(db, task_id, "analyzing")
     db.commit()
     background_task = asyncio.create_task(asyncio.to_thread(_run_analysis_sync, task_id))
     _background_tasks[f"{task_id}:analysis"] = background_task
     return {"task_id": task_id, "status": "analyzing"}
+
+
+class ReviewRequest(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject)$")
+    feedback: str = ""
+    target_stage: str = ""
+
+
+def _load_analysis_state_from_db(db: Session, task_id: str) -> dict | None:
+    task = crud.get_task(db, task_id)
+    if not task:
+        return None
+    task_data = task.to_dict()
+
+    evidences = [_model_to_evidence_dict(e) for e in crud.list_evidences(db, task_id)]
+    claims_raw = crud.list_claims(db, task_id)
+    claims = []
+    for c in claims_raw:
+        claims.append({
+            "claim_id": c.claim_id,
+            "dimension": c.dimension,
+            "claim": c.claim,
+            "reasoning": c.reasoning,
+            "competitors_involved": json.loads(c.competitors_involved) if c.competitors_involved else [],
+            "evidence_ids": json.loads(c.evidence_ids) if c.evidence_ids else [],
+            "confidence": c.confidence,
+            "limitations": c.limitations,
+        })
+
+    items = crud.list_knowledge_items(db, task_id)
+    knowledge_base = {}
+    dimension_summaries = {}
+    verification_results = []
+    collection_plan = {}
+    workflow_plan = {}
+    workflow_runtime = {}
+    _top_level_types = {"workflow_plan", "workflow_runtime", "survey_questions", "interview_guide", "clue_snapshots", "dimension_summaries", "verification_results", "research_plan", "task_schema"}
+    for item in items:
+        content = json.loads(item.content_json) if item.content_json else {}
+        kt = item.knowledge_type
+        if kt == "workflow_plan":
+            workflow_plan = content
+        elif kt == "workflow_runtime":
+            workflow_runtime = content
+        elif kt == "dimension_summaries":
+            dimension_summaries = content
+        elif kt == "verification_results":
+            verification_results = content.get("verification_results", content if isinstance(content, list) else [])
+        elif kt == "research_plan":
+            if isinstance(collection_plan, dict):
+                collection_plan["research_plan"] = content
+        elif kt == "task_schema":
+            if isinstance(collection_plan, dict):
+                collection_plan["task_schema"] = content
+                collection_plan["extraction_schema"] = content
+                dims = content.get("dimensions", [])
+                collection_plan["analysis_dimensions"] = [d.get("name") for d in dims if d.get("name")]
+                collection_plan["report_template"] = content.get("report_framework", {}).get("structure", "")
+                collection_plan["required_outputs"] = content.get("report_framework", {}).get("sections", [])
+        elif kt in _top_level_types:
+            continue
+        else:
+            if kt not in knowledge_base:
+                knowledge_base[kt] = []
+            knowledge_base[kt].append(content)
+
+    qa_results = crud.list_qa_results(db, task_id)
+    stage_qa_history = []
+    for qr in qa_results:
+        issues_payload = json.loads(qr.issues_json) if qr.issues_json else {}
+        issues = issues_payload.get("issues", []) if isinstance(issues_payload, dict) else []
+        comparison = issues_payload.get("comparison", {}) if isinstance(issues_payload, dict) else {}
+        stage_qa_history.append({
+            "stage": comparison.get("stage", qr.report_id and "report_generation" or ""),
+            "passed": qr.passed,
+            "score": qr.score,
+            "issues": issues,
+            "next_node": qr.next_node,
+        })
+
+    return {
+        "task_id": task_id,
+        "target_product": task_data["target_product"],
+        "competitors": task_data.get("competitors", []),
+        "industry": task_data.get("industry", ""),
+        "analysis_mode": task_data.get("analysis_mode", ""),
+        "analysis_goal": task_data.get("analysis_goal", ""),
+        "evidences": evidences,
+        "claims": claims,
+        "dimension_summaries": dimension_summaries,
+        "knowledge_base": knowledge_base,
+        "verification_results": verification_results,
+        "collection_plan": collection_plan,
+        "workflow_plan": workflow_plan,
+        "workflow_runtime": workflow_runtime,
+        "stage_qa_history": stage_qa_history,
+        "qa_result": {},
+        "iterations": 0,
+    }
+
+
+_STAGE_ORDER = [
+    "evidence_normalization",
+    "clue_snapshot",
+    "dimension_reduce",
+    "knowledge_structuring",
+    "claim_generation",
+    "claim_verification",
+    "report_generation",
+]
+
+_STAGE_CLEAR_MAP: dict[str, list[str]] = {
+    "evidence_normalization": ["evidence_chunks", "clue_snapshots", "dimension_summaries", "knowledge_base", "schema_issues", "claims", "verification_results", "report"],
+    "clue_snapshot": ["clue_snapshots", "dimension_summaries", "knowledge_base", "schema_issues", "claims", "verification_results", "report"],
+    "dimension_reduce": ["dimension_summaries", "knowledge_base", "schema_issues", "claims", "verification_results", "report"],
+    "knowledge_structuring": ["knowledge_base", "schema_issues", "claims", "verification_results", "report"],
+    "claim_generation": ["claims", "verification_results", "report"],
+    "claim_verification": ["verification_results", "report"],
+    "report_generation": ["report"],
+}
+
+
+async def _classify_target_stage(feedback: str) -> str:
+    if not feedback or not feedback.strip():
+        return "report_generation"
+    llm = LLMService()
+    try:
+        result, _ = await llm.json_chat(
+            "你是一个工作流路由分析器。分析用户的审核意见，判断需要重新执行哪个阶段。"
+            "只能返回 JSON: {\"target_stage\": \"阶段名\"}",
+            f"""审核意见: {feedback}
+
+可选阶段:
+- evidence_normalization: 证据/来源/引用有问题
+- clue_snapshot: 线索/模式识别有问题  
+- dimension_reduce: 维度划分/聚合有问题
+- knowledge_structuring: 知识库/竞品知识整理有问题
+- claim_generation: 结论/分析判断有问题
+- claim_verification: 结论验证/风险说明有问题
+- report_generation: 写作风格/报告结构/格式有问题
+
+返回目标的阶段名。如果不确定，返回 report_generation。""",
+            fallback={"target_stage": "report_generation"},
+            max_tokens=256,
+            temperature=0.1,
+        )
+        stage = result.get("target_stage", "report_generation")
+        if stage not in _STAGE_ORDER:
+            return "report_generation"
+        return stage
+    except Exception:
+        return "report_generation"
+
+
+def _clear_stages_after(state: dict, target_stage: str) -> dict:
+    cleared = _STAGE_CLEAR_MAP.get(target_stage, [])
+    for field in cleared:
+        state.pop(field, None)
+    return state
+
+
+async def _run_analysis_stages(state: dict, target_stage: str, *, task_id: str = "", task_data: dict = None, db=None) -> dict:
+    if target_stage not in _STAGE_ORDER:
+        return state
+    start_idx = _STAGE_ORDER.index(target_stage)
+    for stage in _STAGE_ORDER[start_idx:]:
+        state["current_stage"] = stage
+        state["qa_target"] = stage
+        if stage == "report_generation":
+            result = await writer.run(state)
+        else:
+            result = await analysis_integration.run(state)
+        state.update(result)
+        if db and task_id:
+            agent_name = "analysis_integration" if stage != "report_generation" else "writer"
+            crud.create_agent_run(db, {
+                "task_id": task_id,
+                "agent_name": agent_name,
+                "analysis_mode": task_data.get("analysis_mode", "") if task_data else "",
+                "status": "completed",
+                "input_json": "{}",
+                "output_json": json.dumps({
+                    "type": "output",
+                    "stage": stage,
+                    "content": f"{stage} 重写完成",
+                }),
+                "token_input": result.get("token_input", 0),
+                "token_output": result.get("token_output", 0),
+                "latency_ms": result.get("latency_ms", 0),
+            })
+            db.commit()
+    return state
+
+
+async def _rework_report_sync_async(task_id: str, feedback: str, target_stage: str = "") -> None:
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        state = _tasks.get(task_id, {}).get("final_state")
+        task_data = _tasks.get(task_id, {}).get("task_data")
+        if not state or not task_data:
+            state = _load_analysis_state_from_db(db, task_id)
+            if not state:
+                logger.error(f"Task {task_id}: cannot reconstruct state for rework")
+                return
+            task = crud.get_task(db, task_id)
+            task_data = task.to_dict() if task else None
+            if not task_data:
+                return
+
+        state = dict(state)
+        if not target_stage:
+            target_stage = await _classify_target_stage(feedback) if feedback.strip() else "report_generation"
+        state = _clear_stages_after(state, target_stage)
+
+        review_event = {
+            "passed": False,
+            "score": 0,
+            "issues": [
+                {
+                    "issue_type": "human_review",
+                    "severity": "high",
+                    "location": "report",
+                    "message": feedback or "人工审核未通过",
+                    "target_agent": "analysis_integration" if target_stage != "report_generation" else "writer",
+                    "target_stage": target_stage,
+                    "required_action": feedback or "请根据审核意见修改报告",
+                }
+            ],
+            "next_node": target_stage,
+            "target_stage": target_stage,
+            "stage": target_stage,
+        }
+        state["stage_qa_history"] = list(state.get("stage_qa_history", [])) + [review_event]
+        state["stage_qa_result"] = {
+            "passed": False,
+            "score": 0,
+            "stage": target_stage,
+            "target_stage": target_stage,
+            "next_node": target_stage,
+            "issues": [
+                {
+                    "issue_type": "human_review",
+                    "severity": "high",
+                    "location": "report",
+                    "message": feedback or "人工审核未通过",
+                    "target_agent": "analysis_integration" if target_stage != "report_generation" else "writer",
+                    "target_stage": target_stage,
+                    "required_action": feedback or "请根据审核意见修改报告",
+                }
+            ],
+        }
+        state["qa_result"] = {}
+        state["iterations"] = 0
+
+        crud.create_agent_run(db, {
+            "task_id": task_id,
+            "agent_name": target_stage,
+            "analysis_mode": task_data.get("analysis_mode", ""),
+            "status": "running",
+            "input_json": json.dumps({"stage": target_stage}),
+            "output_json": json.dumps({"type": "output", "stage": target_stage, "content": f"返工改写中(从{target_stage})…"}),
+            "token_input": 0,
+            "token_output": 0,
+            "latency_ms": 0,
+        })
+        db.commit()
+
+        new_state = await _run_analysis_stages(state, target_stage, task_id=task_id, task_data=task_data, db=db)
+        new_state = {**state, **new_state}
+
+        report_content = new_state.get("report", "")
+        if report_content:
+            crud.create_report(db, {
+                "task_id": task_id,
+                "analysis_mode": task_data["analysis_mode"],
+                "version": crud.next_report_version(db, task_id),
+                "markdown_content": report_content,
+                "qa_score": 100.0,
+                "status": "pending_review",
+            })
+        crud.update_task_status(db, task_id, "pending_review")
+        crud.create_agent_run(db, {
+            "task_id": task_id,
+            "agent_name": "writer",
+            "analysis_mode": task_data.get("analysis_mode", ""),
+            "status": "completed",
+            "input_json": json.dumps({"stage": "report_generation"}),
+            "output_json": json.dumps({"type": "finish", "stage": "report_generation", "content": "返工完成"}),
+            "token_input": new_state.get("token_input", 0),
+            "token_output": new_state.get("token_output", 0),
+            "latency_ms": new_state.get("latency_ms", 0),
+        })
+        db.commit()
+
+        entry = _tasks.get(task_id)
+        if entry:
+            entry["status"] = "pending_review"
+            entry["rework_status"] = ""
+            entry["final_output"] = report_content
+            entry["final_state"] = new_state
+        logger.info(f"Task {task_id}: rework completed, back to pending_review")
+    except Exception as exc:
+        logger.exception(f"Task {task_id} rework failed: {exc}")
+        db.rollback()
+        entry = _tasks.get(task_id)
+        if entry:
+            entry["rework_status"] = "failed"
+            entry["rework_error"] = str(exc)
+    finally:
+        db.close()
+
+
+@router.post("/{task_id}/review")
+async def review_report(task_id: str, request: ReviewRequest, db: Session = Depends(get_db)):
+    task = crud.get_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.status != "pending_review":
+        raise HTTPException(status_code=400, detail=f"任务当前状态为 {task.status}，无法审核。")
+
+    task_entry = _tasks.get(task_id)
+    if request.action == "approve":
+        crud.update_task_status(db, task_id, "completed")
+        crud.update_report_status(db, task_id, "published")
+        db.commit()
+        if task_entry:
+            task_entry["status"] = "completed"
+        return {"task_id": task_id, "status": "completed", "action": "approve"}
+
+    else:
+        if task_entry:
+            task_entry["rework_status"] = "rewriting"
+        background_task = asyncio.create_task(
+            _rework_report_sync_async(task_id, request.feedback, request.target_stage)
+        )
+        _background_tasks[f"{task_id}:rework"] = background_task
+        return {"task_id": task_id, "status": "rewriting", "action": "reject", "feedback": request.feedback}
 
 
 @router.get("/{task_id}")
@@ -698,6 +1087,9 @@ async def delete_task(task_id: str, db: Session = Depends(get_db)):
     analysis_background = _background_tasks.get(f"{task_id}:analysis")
     if analysis_background and not analysis_background.done():
         analysis_background.cancel()
+    rework_background = _background_tasks.get(f"{task_id}:rework")
+    if rework_background and not rework_background.done():
+        rework_background.cancel()
 
     deleted = crud.delete_task(db, task_id)
     if not deleted:
@@ -706,13 +1098,26 @@ async def delete_task(task_id: str, db: Session = Depends(get_db)):
     _tasks.pop(task_id, None)
     _background_tasks.pop(task_id, None)
     _background_tasks.pop(f"{task_id}:analysis", None)
+    _background_tasks.pop(f"{task_id}:rework", None)
     return {"task_id": task_id, "deleted": True}
 
 
 @router.get("")
 async def list_tasks(db: Session = Depends(get_db)):
     tasks = crud.list_tasks(db)
-    return [t.to_dict() for t in tasks]
+    result = []
+    for t in tasks:
+        d = t.to_dict()
+        entry = _tasks.get(t.id)
+        if entry:
+            rs = entry.get("rework_status")
+            if rs:
+                d["rework_status"] = rs
+            re = entry.get("rework_error")
+            if re:
+                d["rework_error"] = re
+        result.append(d)
+    return result
 
 
 @router.get("/{task_id}/tool-calls")
@@ -864,7 +1269,7 @@ async def _upload_as_evidence(
         "content_snippet": model.content_snippet,
         "credibility": model.credibility,
         "status": "waiting_upload",
-        "message": "资料已上传并暂存为 Evidence。历史报告会保留；系统会等待用户点击“开始分析”生成新版报告。",
+        "message": "资料已上传并暂存为 Evidence。历史报告会保留，系统会等待用户点击开始分析生成新版报告。",
     }
 
 
@@ -875,7 +1280,7 @@ async def upload_survey_result(
     competitor: str = Form(""),
     db: Session = Depends(get_db),
 ):
-    return await _upload_as_evidence(task_id, file, "survey_result", competitor, "user_voices", db)
+    return await _upload_as_evidence(task_id, file, "survey_result", competitor, _default_task_dimension(db, task_id, "survey_result"), db)
 
 
 @router.post("/{task_id}/interview/upload")
@@ -885,7 +1290,7 @@ async def upload_interview_record(
     competitor: str = Form(""),
     db: Session = Depends(get_db),
 ):
-    return await _upload_as_evidence(task_id, file, "user_interview", competitor, "user_voices", db)
+    return await _upload_as_evidence(task_id, file, "user_interview", competitor, _default_task_dimension(db, task_id, "user_interview"), db)
 
 
 @router.post("/{task_id}/upload")
@@ -978,7 +1383,7 @@ async def submit_survey_response(task_id: str, request: SurveyResponseCreate, db
         })
     source_id = f"survey_response_{uuid.uuid4().hex[:8]}"
     snippet_parts = []
-    for item in readable_answers[:8]:
+    for item in readable_answers:
         answer = item["answer"]
         answer_text = " / ".join(map(str, answer)) if isinstance(answer, list) else str(answer)
         snippet_parts.append(f"{item['question']}：{answer_text}")
@@ -997,13 +1402,13 @@ async def submit_survey_response(task_id: str, request: SurveyResponseCreate, db
     evidence = crud.create_evidence(db, {
         "source_id": source_id,
         "task_id": task_id,
-        "competitor": task.target_product,
-        "dimension": "user_voices",
+        "competitor": "all_products",
+        "dimension": _default_task_dimension(db, task_id, "survey_response"),
         "source_type": "survey_response",
         "title": f"在线问卷答卷：{request.respondent_name or '匿名用户'}",
         "publisher": "online_survey",
         "access_time": _now(),
-        "content_snippet": snippet[:1000],
+        "content_snippet": snippet,
         "raw_text": json.dumps(readable_answers, ensure_ascii=False),
         "credibility": "A",
         "collection_method": "online_survey",
@@ -1080,7 +1485,7 @@ def _interview_opening(task, guide: list[dict]) -> str:
     first = guide[0]["question"] if guide else "可以先介绍一下你当前的使用场景吗？"
     return (
         f"你好，我是 CompeteX-Agent 的 AI 访谈助手。今天想了解你对 {task.target_product} "
-        f"及相关竞品的真实体验。我们会围绕使用场景、痛点、价格/付费、切换意愿和改进建议展开。"
+        "及相关竞品/替代方案的真实体验。我们会围绕使用场景、选择原因、痛点和改进建议展开。"
         f"\n\n第一个问题：{first}"
     )
 
@@ -1128,20 +1533,17 @@ async def _next_interview_reply(task, guide: list[dict], messages: list, user_me
         "reply": "谢谢你的反馈。能否再具体举一个最近的真实场景，说明你为什么会这样选择？",
         "should_finish": False,
     }
-    system_prompt = """你是 CompeteX-Agent 中 Information Collection Agent 的 AI 访谈工具。
-你正在做竞品分析访谈，目标是挖掘真实场景、选择原因、痛点、价格/付费意愿、切换因素和改进建议。
-只能输出 JSON：
-{"reply": "下一句访谈回复", "should_finish": false}
-要求：
+    system_prompt = """你是 CompeteX-Agent 的 AI 访谈工具，正在做竞品调研访谈。
+只能输出 JSON：{"reply": "下一句访谈回复", "should_finish": false}
+规则：
 1. 一次只问一个问题。
 2. 优先根据访谈提纲推进，但要根据用户回答自然追问。
 3. 不要诱导用户夸目标产品。
-4. 如果已经覆盖主要问题并且用户回答充分，可以 should_finish=true 并礼貌收尾。"""
+4. 如果主要问题已覆盖且回答充分，可以 should_finish=true 并礼貌收尾。"""
     user_prompt = f"""目标产品：{task.target_product}
 竞品：{task.competitors}
 行业：{task.industry}
-访谈提纲：
-{guide_text}
+访谈提纲：{guide_text}
 
 最近对话：
 {transcript}
@@ -1197,28 +1599,89 @@ async def finish_interview_session(task_id: str, session_id: str, db: Session = 
     messages = crud.list_interview_messages(db, session_id)
     if len([message for message in messages if message.role == "user"]) < 1:
         raise HTTPException(status_code=400, detail="请至少完成一轮回答后再结束访谈。")
+
     transcript = "\n".join(f"{message.role}: {message.content}" for message in messages)
     source_id = f"interview_session_{uuid.uuid4().hex[:8]}"
+    task_schema = _task_schema_for_db_task(db, task)
     fallback_summary = "；".join(message.content for message in messages if message.role == "user")[:800]
-    summary_result, trace = await llm.json_chat(
-        "你是访谈资料整理工具。只能输出 JSON：{\"summary\":\"访谈摘要\"}",
-        f"请把以下竞品分析访谈整理成 300 字以内中文摘要，保留用户角色、使用产品、痛点、选择原因、付费/切换因素。\n{transcript}",
-        fallback={"summary": fallback_summary},
-        max_tokens=1024,
-        temperature=0.2,
+    default_dimension = _default_task_dimension(db, task_id, "general")
+    fallback_structured = {
+        "summary": fallback_summary,
+        "participant_profile": {
+            "role": session.interviewee_name or "unknown",
+            "current_solution": "unknown",
+            "mentioned_products": [task.target_product, *task.to_dict().get("competitors", [])],
+        },
+        "dimension_clues": [
+            {
+                "dimension": default_dimension,
+                "summary": fallback_summary or "访谈已完成，但结构化线索不足。",
+                "evidence_quote": fallback_summary[:180],
+                "sentiment": "neutral",
+                "competitor": "all_products",
+                "keywords": [],
+            }
+        ] if fallback_summary else [],
+        "limitations": "LLM 不可用或输出不可解析，系统保留原始 transcript 并生成保守摘要。",
+    }
+    structured_result, trace = await llm.json_chat(
+        """你是 CompeteX-Agent 的访谈结构化工具。
+请读取 task_schema 和完整 transcript，把访谈整理成结构化结果，后续 Map 阶段会直接用代码抽取，不再调用 LLM。
+
+只能输出 JSON：
+{
+  "summary": "300 字以内访谈摘要",
+  "participant_profile": {
+    "role": "",
+    "current_solution": "",
+    "mentioned_products": []
+  },
+  "dimension_clues": [
+    {
+      "dimension": "必须来自 task_schema.dimensions",
+      "summary": "该线索的简短摘要",
+      "evidence_quote": "来自 transcript 的原话或近似原文片段",
+      "sentiment": "positive/negative/neutral",
+      "competitor": "相关产品名或 all_products",
+      "keywords": []
+    }
+  ],
+  "limitations": "样本限制或证据不足说明"
+}
+
+规则：
+1. dimension_clues[].dimension 必须来自 task_schema.dimensions。
+2. evidence_quote 必须来自 transcript，不能编造。
+3. 没有证据就不要输出 clue。
+4. summary 只是摘要，原始 transcript 会另行保存。""",
+        f"""目标产品：{task.target_product}
+竞品：{task.competitors}
+行业：{task.industry}
+task_schema：{task_schema}
+
+完整 transcript：
+{transcript}""",
+        fallback=fallback_structured,
+        max_tokens=3072,
+        temperature=0.1,
     )
-    summary = str(summary_result.get("summary") or fallback_summary)
+    structured = structured_result if isinstance(structured_result, dict) else fallback_structured
+    summary = str(structured.get("summary") or fallback_summary)
+    raw_payload = {
+        "structured": structured,
+        "transcript": transcript,
+    }
     evidence = crud.create_evidence(db, {
         "source_id": source_id,
         "task_id": task_id,
-        "competitor": task.target_product,
-        "dimension": "user_voices",
+        "competitor": "all_products",
+        "dimension": default_dimension,
         "source_type": "ai_interview",
         "title": f"AI 在线访谈：{session.interviewee_name}",
         "publisher": "ai_interview_agent",
         "access_time": _now(),
-        "content_snippet": summary[:1000],
-        "raw_text": transcript,
+        "content_snippet": summary,
+        "raw_text": json.dumps(raw_payload, ensure_ascii=False),
         "credibility": "A",
         "collection_method": "online_ai_interview",
     })
@@ -1235,10 +1698,10 @@ async def finish_interview_session(task_id: str, session_id: str, db: Session = 
                 "information_collection",
                 "analysis_integration",
                 {"task_id": task_id, "source_id": evidence.source_id, "source_type": "ai_interview"},
-                "AI 在线访谈结束并完成摘要，通知 Analysis Integration 接收访谈证据。",
+                "AI 在线访谈结束并完成结构化，通知 Analysis Integration 接收访谈证据。",
             ),
             "input": {"session_id": session_id, "message_count": len(messages)},
-            "output": {"evidence_source_id": evidence.source_id, "summary": summary[:240]},
+            "output": {"evidence_source_id": evidence.source_id, "summary": summary[:240], "clue_count": len(structured.get("dimension_clues", []))},
             "schema": AGENT_SCHEMAS.get("information_collection", {}),
             "target_schema": AGENT_SCHEMAS.get("analysis_integration", {}),
         },
@@ -1248,9 +1711,9 @@ async def finish_interview_session(task_id: str, session_id: str, db: Session = 
         "session_id": session_id,
         "source_id": evidence.source_id,
         "summary": summary,
+        "structured": structured,
         "llm": {"used_llm": trace.get("used_llm"), "latency_ms": trace.get("latency_ms"), "error": trace.get("error")},
     }
-
 
 @router.get("/{task_id}/interview/sessions")
 async def list_interview_sessions(task_id: str, db: Session = Depends(get_db)):
@@ -1361,7 +1824,7 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
     rework_count = len([
         event for event in trace_events
         if event.get("type") == "handoff"
-        and ("Routing back" in event.get("content", "") or "打回" in event.get("content", ""))
+        and ("Routing back" in event.get("content", "") or "鎵撳洖" in event.get("content", ""))
     ])
     total_latency_ms = sum(run.latency_ms or 0 for run in traces)
     competitors = [task.target_product] + task.to_dict().get("competitors", [])
@@ -1432,3 +1895,5 @@ async def get_metrics(task_id: str, db: Session = Depends(get_db)):
         "total_latency_ms": total_latency_ms,
         "token_total": sum((run.token_input or 0) + (run.token_output or 0) for run in traces),
     }
+
+

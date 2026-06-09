@@ -15,3 +15,5 @@ python-docx>=1.1.0
 openpyxl>=3.1.0
 python-multipart==0.0.19
 loguru==0.7.3
+crawl4ai>=0.8.0
+tavily-python>=0.5.0

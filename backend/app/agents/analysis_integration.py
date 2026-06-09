@@ -213,6 +213,8 @@ async def run(state: AgentState) -> AgentState:
         return {
             "claims": result.get("claims", state.get("claims", [])),
             "schema_issues": result.get("schema_issues", []),
+            "swot": result.get("swot"),
+            "comparison_matrix": result.get("comparison_matrix"),
             "current_agent": "analysis_integration",
             "current_stage": stage,
             "qa_target": qa_target,

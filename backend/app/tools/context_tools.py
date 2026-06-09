@@ -8,19 +8,6 @@ from typing import Any
 from app.config import settings
 
 
-DIMENSION_KEYWORDS: dict[str, set[str]] = {
-    "offering_structure": {"功能", "能力", "服务", "场景", "集成", "feature", "workflow", "product", "service"},
-    "pricing": {"价格", "套餐", "付费", "预算", "订阅", "费用", "pricing", "price", "plan", "billing"},
-    "target_users": {"用户", "画像", "角色", "人群", "需求", "persona", "user", "segment"},
-    "user_voices": {"反馈", "痛点", "满意", "抱怨", "建议", "voice", "review", "pain", "feedback"},
-    "market_opportunity": {"市场", "机会", "需求", "增长", "替代", "market", "opportunity", "demand"},
-    "positioning_matrix": {"定位", "差异化", "竞品", "替代", "positioning", "competitor", "differentiation"},
-    "business_model": {"商业模式", "收入", "付费", "订阅", "business", "revenue", "monetization"},
-    "mvp_suggestions": {"mvp", "最小可行", "优先级", "路线图", "roadmap", "priority"},
-    "roadmap_suggestions": {"路线图", "迭代", "优先级", "改进", "roadmap", "iteration", "priority"},
-}
-
-
 def _text(value: Any) -> str:
     if value is None:
         return ""
@@ -42,16 +29,40 @@ def tokenize(text: str) -> list[str]:
     return ascii_tokens + cjk_tokens
 
 
+_JUNK_CHUNK_MIN_LENGTH = 100
+_JUNK_CHUNK_PATTERNS: list[re.Pattern] = [
+    re.compile(r"登录|注册|忘记密码|验证码"),
+    re.compile(r"copyright|©|all rights reserved", re.I),
+    re.compile(r"首页|上一页|下一页|末页|第\d+页"),
+    re.compile(r"footer|sidebar|menu|navbar|breadcrumb", re.I),
+    re.compile(r"热门推荐|相关文章|推荐文章|猜你喜欢"),
+    re.compile(r"分享到|微信|微博|QQ空间|复制链接"),
+    re.compile(r"广告|推广|赞助|软文"),
+    re.compile(r"sign\s*(?:in|up)|log\s*(?:in|out)|register|subscribe", re.I),
+    re.compile(r"get\s+started|learn\s+more|read\s+more|view\s+all", re.I),
+    re.compile(r"products?|solutions?|resources|pricing|enterprise", re.I),
+    re.compile(r"features?|blog|support|docs?(?:umentation)?", re.I),
+]
+
+
+def _is_junk_chunk(text: str) -> bool:
+    stripped = re.sub(r"\s+", "", text)
+    if len(stripped) < _JUNK_CHUNK_MIN_LENGTH:
+        return True
+    nav_count = sum(1 for p in _JUNK_CHUNK_PATTERNS if p.search(text))
+    return nav_count >= 3
+
+
 def chunk_evidences(evidences: list[dict]) -> tuple[list[dict], dict]:
     started = time.time()
     chunk_size = max(settings.EVIDENCE_CHUNK_SIZE, 300)
-    overlap = min(max(settings.EVIDENCE_CHUNK_OVERLAP, 0), chunk_size // 3)
     chunks: list[dict] = []
+    junk_count = 0
+    total_chunks = 0
     for evidence in evidences:
         source_id = evidence.get("source_id", "")
         text = "\n".join([
             evidence.get("title", ""),
-            evidence.get("content_snippet", ""),
             evidence.get("raw_text", ""),
         ]).strip()
         if not text:
@@ -61,7 +72,8 @@ def chunk_evidences(evidences: list[dict]) -> tuple[list[dict], dict]:
         while start < len(text):
             end = min(start + chunk_size, len(text))
             chunk_text = text[start:end].strip()
-            if chunk_text:
+            total_chunks += 1
+            if chunk_text and not _is_junk_chunk(chunk_text):
                 chunks.append({
                     "chunk_id": f"{source_id}_chunk_{index:04d}",
                     "source_id": source_id,
@@ -71,17 +83,19 @@ def chunk_evidences(evidences: list[dict]) -> tuple[list[dict], dict]:
                     "source_type": evidence.get("source_type", ""),
                     "text": chunk_text,
                 })
+                index += 1
+            else:
+                junk_count += 1
             if end >= len(text):
                 break
-            start = end - overlap
-            index += 1
+            start = end
     trace = {
         "tool_name": "chunk_processor.split_evidence",
         "status": "success",
         "latency_ms": (time.time() - started) * 1000,
         "error": "",
-        "input_json": {"evidence_count": len(evidences), "chunk_size": chunk_size, "overlap": overlap},
-        "output_json": {"chunk_count": len(chunks)},
+        "input_json": {"evidence_count": len(evidences), "chunk_size": chunk_size, "overlap": 0},
+        "output_json": {"chunk_count": len(chunks), "junk_filtered": junk_count, "total_chunks": total_chunks},
     }
     return chunks, trace
 
@@ -107,9 +121,11 @@ def select_clues(
     dimension: str = "",
     query: str = "",
     top_k: int = 20,
+    keyword_map: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict], dict]:
     started = time.time()
-    terms = set(tokenize(query)) | DIMENSION_KEYWORDS.get(dimension, set())
+    dimension_terms = (keyword_map or {}).get(dimension, set())
+    terms = set(tokenize(query)) | set(str(term).lower() for term in dimension_terms)
     scored: list[tuple[float, dict]] = []
     for clue in clues:
         text = _clue_search_text(clue)
@@ -135,10 +151,10 @@ def select_clues(
     return selected, trace
 
 
-def group_clues_by_dimension(clues: list[dict]) -> dict[str, list[dict]]:
+def group_clues_by_dimension(clues: list[dict], default_dimension: str = "general") -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for clue in clues:
-        grouped[clue.get("dimension") or "user_voices"].append(clue)
+        grouped[clue.get("dimension") or default_dimension].append(clue)
     return dict(grouped)
 
 
@@ -151,9 +167,10 @@ def clue_context(clues: list[dict], max_chars_per_item: int = 700) -> str:
     )
 
 
-def support_diagnostics(claim: dict, evidences: list[dict]) -> dict:
+def support_diagnostics(claim: dict, evidences: list[dict], keyword_map: dict[str, set[str]] | None = None) -> dict:
+    dimension = _text(claim.get("dimension"))
     claim_terms = set(tokenize(" ".join(_text(claim.get(key)) for key in ["dimension", "claim", "reasoning"])))
-    claim_terms |= DIMENSION_KEYWORDS.get(_text(claim.get("dimension")), set())
+    claim_terms |= set((keyword_map or {}).get(dimension, set()))
     evidence_terms: set[str] = set()
     evidence_ids = []
     quote_hits = []
@@ -162,11 +179,12 @@ def support_diagnostics(claim: dict, evidences: list[dict]) -> dict:
         text = " ".join(_text(evidence.get(key)) for key in ["dimension", "title", "content_snippet", "raw_text"])
         evidence_terms.update(tokenize(text))
         if evidence.get("content_snippet"):
-            quote_hits.append(evidence.get("content_snippet", "")[:160])
+            quote_hits.append(evidence.get("content_snippet", "") or evidence.get("raw_text", ""))
     matched_terms = sorted(term for term in claim_terms if term in evidence_terms)
     score = len(matched_terms) / max(len(claim_terms), 1)
-    if claim.get("dimension") and any(evidence.get("dimension") == claim.get("dimension") for evidence in evidences):
+    if dimension and any(evidence.get("dimension") == dimension for evidence in evidences):
         score += 0.25
+    score = min(score, 1.0)
     return {
         "claim_id": claim.get("claim_id"),
         "evidence_ids": evidence_ids,
@@ -175,3 +193,4 @@ def support_diagnostics(claim: dict, evidences: list[dict]) -> dict:
         "matched_terms": matched_terms[:12],
         "supporting_quotes": quote_hits[:3],
     }
+

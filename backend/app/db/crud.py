@@ -205,8 +205,8 @@ def create_evidence(db: Session, data: dict) -> EvidenceModel:
         title=data.get("title", ""),
         publisher=data.get("publisher", ""),
         access_time=data.get("access_time", _now()),
-        content_snippet=data.get("content_snippet", ""),
-        raw_text=data.get("raw_text", ""),
+        content_snippet=data.get("content_snippet", "").replace("\x00", ""),
+        raw_text=(data.get("raw_text", "") or "").replace("\x00", ""),
         raw_text_hash=data.get("raw_text_hash", ""),
         credibility=data.get("credibility", "B"),
         collection_method=data.get("collection_method", "public_web"),
@@ -294,6 +294,11 @@ def get_latest_report(db: Session, task_id: str) -> ReportModel | None:
         select(ReportModel).where(ReportModel.task_id == task_id).order_by(desc(ReportModel.version)).limit(1)
     ).scalar_one_or_none()
 
+
+def update_report_status(db: Session, task_id: str, status: str) -> None:
+    report = get_latest_report(db, task_id)
+    if report:
+        report.status = status
 
 def next_report_version(db: Session, task_id: str) -> int:
     latest = get_latest_report(db, task_id)

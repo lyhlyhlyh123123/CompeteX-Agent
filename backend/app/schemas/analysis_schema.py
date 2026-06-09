@@ -1,5 +1,5 @@
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class Claim(BaseModel):
@@ -32,7 +32,7 @@ class ComparisonMatrixRow(BaseModel):
 
 
 class ComparisonMatrix(BaseModel):
-    matrix_type: str = "feature_gap_matrix"
+    matrix_type: str = "dynamic_comparison_matrix"
     dimensions: list[str] = []
     rows: list[ComparisonMatrixRow] = []
 
@@ -48,20 +48,9 @@ class Recommendation(BaseModel):
     evidence_ids: list[str] = []
 
 
-class ProductManagerOutput(BaseModel):
-    feature_gap_matrix: Optional[ComparisonMatrix] = None
-    pricing_comparison: list[Claim] = []
-    user_pain_points: list[Claim] = []
-    priority_suggestions: list[Recommendation] = []
-    roadmap_suggestions: list[str] = []
+class DynamicAnalysisOutput(BaseModel):
+    claims: list[Claim] = []
+    comparison_matrix: Optional[ComparisonMatrix] = None
+    recommendations: list[Recommendation] = []
     swot: Optional[SWOT] = None
 
-
-class FounderOutput(BaseModel):
-    market_opportunity: list[Claim] = []
-    positioning_matrix: Optional[ComparisonMatrix] = None
-    business_model_comparison: list[Claim] = []
-    target_segment: list[Claim] = []
-    go_to_market_suggestions: list[str] = []
-    mvp_suggestions: list[str] = []
-    swot: Optional[SWOT] = None

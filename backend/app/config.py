@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     EVIDENCE_CHUNK_SIZE: int = 900
     EVIDENCE_CHUNK_OVERLAP: int = 120
 
+    TAVILY_API_KEY: str = ""
+
     MAX_ITERATIONS: int = 3
     LLM_TIMEOUT_SECONDS: int = 90
     CORS_ORIGINS: list[str] = [

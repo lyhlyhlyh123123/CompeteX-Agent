@@ -5,11 +5,11 @@ from app.agents.state import AgentState
 from app.agents.workflow import DESIGN_STAGES, owner_for_stage
 
 
-def route_orchestrator_dispatch(state: AgentState) -> str:
+def route_dispatch(state: AgentState) -> str:
     if state.get("status") == "failed":
         return END
     stage = state.get("current_stage", "")
-    if stage in {"design_complete", "final_report"}:
+    if stage in {"design_complete", "final_report", "pending_review"}:
         return END
     target = owner_for_stage(state.get("workflow_plan", {}), stage)
     if target in {"information_collection", "analysis_integration", "writer"}:
@@ -17,34 +17,34 @@ def route_orchestrator_dispatch(state: AgentState) -> str:
     return END
 
 
-def route_design_qa_to_orchestrator(state: AgentState) -> str:
+def route_design_qa_to_dispatch(state: AgentState) -> str:
     result = state.get("stage_qa_result", {})
     if result.get("forced_forward"):
-        return "orchestrator_dispatch"
+        return "dispatch"
     target_stage = result.get("target_stage", state.get("current_stage", ""))
     if not result.get("passed", False) and target_stage in DESIGN_STAGES:
         if target_stage == "survey_generation" and state.get("survey_iterations", 0) >= state.get("max_iterations", 3):
             return END
         if target_stage == "interview_generation" and state.get("interview_iterations", 0) >= state.get("max_iterations", 3):
             return END
-    return "orchestrator_dispatch"
+    return "dispatch"
 
 
-def route_analysis_qa_to_orchestrator(state: AgentState) -> str:
+def route_analysis_qa_to_dispatch(state: AgentState) -> str:
     result = state.get("stage_qa_result", {})
     if state.get("status") == "failed":
         return END
-    if result.get("forced_stop"):
-        return "orchestrator_dispatch"
+    if result.get("forced_stop") or result.get("forced_forward"):
+        return "dispatch"
     if not result.get("passed", False) and state.get("iterations", 0) >= state.get("max_iterations", 3):
         return END
-    return "orchestrator_dispatch"
+    return "dispatch"
 
 
 def build_design_graph():
     graph = StateGraph(AgentState)
     graph.add_node("orchestrator_start", orchestrator.run_design)
-    graph.add_node("orchestrator_dispatch", orchestrator.dispatch_after_qa)
+    graph.add_node("dispatch", orchestrator.dispatch_after_qa)
     graph.add_node("planner", planner.run)
     graph.add_node("information_collection", information_collection.run)
     graph.add_node("qa", qa.run)
@@ -55,15 +55,15 @@ def build_design_graph():
     graph.add_edge("information_collection", "qa")
     graph.add_conditional_edges(
         "qa",
-        route_design_qa_to_orchestrator,
+        route_design_qa_to_dispatch,
         {
-            "orchestrator_dispatch": "orchestrator_dispatch",
+            "dispatch": "dispatch",
             END: END,
         },
     )
     graph.add_conditional_edges(
-        "orchestrator_dispatch",
-        route_orchestrator_dispatch,
+        "dispatch",
+        route_dispatch,
         {
             "information_collection": "information_collection",
             END: END,
@@ -75,7 +75,7 @@ def build_design_graph():
 def build_analysis_graph():
     graph = StateGraph(AgentState)
     graph.add_node("orchestrator_start", orchestrator.run_analysis)
-    graph.add_node("orchestrator_dispatch", orchestrator.dispatch_after_qa)
+    graph.add_node("dispatch", orchestrator.dispatch_after_qa)
     graph.add_node("analysis_integration", analysis_integration.run)
     graph.add_node("writer", writer.run)
     graph.add_node("qa", qa.run)
@@ -86,15 +86,15 @@ def build_analysis_graph():
     graph.add_edge("writer", "qa")
     graph.add_conditional_edges(
         "qa",
-        route_analysis_qa_to_orchestrator,
+        route_analysis_qa_to_dispatch,
         {
-            "orchestrator_dispatch": "orchestrator_dispatch",
+            "dispatch": "dispatch",
             END: END,
         },
     )
     graph.add_conditional_edges(
-        "orchestrator_dispatch",
-        route_orchestrator_dispatch,
+        "dispatch",
+        route_dispatch,
         {
             "analysis_integration": "analysis_integration",
             "writer": "writer",
